@@ -4181,7 +4181,7 @@ dependencies = [
  "libc",
  "log",
  "rand_core 0.6.4",
- "rsa 0.9.10",
+ "rsa 0.10.0",
  "serde",
  "serde_yaml",
  "signature 2.2.0",

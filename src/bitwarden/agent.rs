@@ -3,9 +3,10 @@ use async_trait::async_trait;
 use log::{debug, warn};
 use rsa::pkcs1v15::SigningKey;
 use rsa::sha2::{Sha256, Sha512};
+use rsa::signature::{SignatureEncoding as _, Signer as _};
 use rsa::traits::PublicKeyParts;
-use rsa::BigUint;
-use signature::{SignatureEncoding, Signer};
+use rsa::BoxedUint;
+use signature::Signer;
 use ssh_agent_lib::agent::Session;
 use ssh_agent_lib::error::AgentError;
 use ssh_agent_lib::proto::{
@@ -39,27 +40,52 @@ fn rsa_hash_from_flags(flags: u32) -> HashAlg {
     }
 }
 
-fn mpint_to_biguint(value: &Mpint) -> Result<BigUint, AgentError> {
-    BigUint::try_from(value).map_err(|e| agent_error(format!("Invalid RSA key component: {e}")))
+/// Big-endian magnitude of a non-negative SSH `mpint`
+fn mpint_bytes(value: &Mpint) -> Result<&[u8], AgentError> {
+    value
+        .as_positive_bytes()
+        .ok_or_else(|| agent_error("Invalid RSA key component: not a positive integer"))
+}
+
+/// Decode an SSH `mpint` into a constant-time integer with the given storage width
+fn mpint_to_uint(value: &Mpint, bits_precision: u32) -> Result<BoxedUint, AgentError> {
+    BoxedUint::from_be_slice(mpint_bytes(value)?, bits_precision)
+        .map_err(|e| agent_error(format!("Invalid RSA key component: {e:?}")))
+}
+
+/// Convert an `ssh-key` RSA keypair into an `rsa` 0.10 private key.
+///
+/// ssh-key's own `TryFrom<&RsaKeypair> for rsa::PrivateKey` (rsa 0.9) can't be used:
+/// ssh-key 0.6.7 passes `p` twice as the prime factors, which rsa rejects during key
+/// validation, so every RSA sign request failed with `SSH_AGENT_FAILURE`. rsa 0.10 is
+/// also constant-time, unlike rsa 0.9 (RUSTSEC-2023-0071).
+fn rsa_private_key(keypair: &RsaKeypair) -> Result<rsa::PrivateKey, AgentError> {
+    // Same storage widths as rsa's PKCS#1 decoder: modulus width for n, d and the primes
+    let n_bytes = mpint_bytes(&keypair.public.n)?;
+    let bits = u32::try_from(n_bytes.len())
+        .ok()
+        .and_then(|len| len.checked_mul(8))
+        .ok_or_else(|| agent_error("Invalid RSA key: modulus too large"))?;
+    let e_bits = u32::try_from(mpint_bytes(&keypair.public.e)?.len())
+        .ok()
+        .and_then(|len| len.checked_mul(8))
+        .ok_or_else(|| agent_error("Invalid RSA key: public exponent too large"))?;
+
+    rsa::PrivateKey::from_components(
+        mpint_to_uint(&keypair.public.n, bits)?,
+        mpint_to_uint(&keypair.public.e, e_bits)?,
+        mpint_to_uint(&keypair.private.d, bits)?,
+        vec![
+            mpint_to_uint(&keypair.private.p, bits)?,
+            mpint_to_uint(&keypair.private.q, bits)?,
+        ],
+    )
+    .map_err(|e| agent_error(format!("Invalid RSA private key: {e}")))
 }
 
 /// Create an RSA PKCS#1 v1.5 signature (`rsa-sha2-256` / `rsa-sha2-512`).
-///
-/// The RSA private key is built here from `(p, q)` instead of using ssh-key's
-/// `TryFrom<&RsaKeypair> for rsa::RsaPrivateKey`: ssh-key 0.6.7 passes `p` twice as
-/// the prime factors, which `rsa` 0.9 rejects during key validation, so every RSA
-/// sign request failed with `SSH_AGENT_FAILURE`.
 fn sign_rsa(keypair: &RsaKeypair, data: &[u8], hash: HashAlg) -> Result<Signature, AgentError> {
-    let private_key = rsa::RsaPrivateKey::from_components(
-        mpint_to_biguint(&keypair.public.n)?,
-        mpint_to_biguint(&keypair.public.e)?,
-        mpint_to_biguint(&keypair.private.d)?,
-        vec![
-            mpint_to_biguint(&keypair.private.p)?,
-            mpint_to_biguint(&keypair.private.q)?,
-        ],
-    )
-    .map_err(|e| agent_error(format!("Invalid RSA private key: {e}")))?;
+    let private_key = rsa_private_key(keypair)?;
 
     if private_key.size().saturating_mul(8) < RSA_MIN_KEY_SIZE_BITS {
         return Err(agent_error(format!(
@@ -320,14 +346,39 @@ mod tests {
     }
 
     /// Ephemeral RSA key, generated once per test run (keygen is slow in debug builds)
-    fn rsa_test_key() -> &'static rsa::RsaPrivateKey {
-        static KEY: OnceLock<rsa::RsaPrivateKey> = OnceLock::new();
-        KEY.get_or_init(|| rsa::RsaPrivateKey::new(&mut OsRng, 2048).unwrap())
+    fn rsa_ssh_key() -> PrivateKey {
+        static KEY: OnceLock<PrivateKey> = OnceLock::new();
+        KEY.get_or_init(|| {
+            let keypair = RsaKeypair::random(&mut OsRng, 2048).unwrap();
+            PrivateKey::new(KeypairData::Rsa(keypair), "rsa-test").unwrap()
+        })
+        .clone()
     }
 
-    fn rsa_ssh_key() -> PrivateKey {
-        let keypair = RsaKeypair::try_from(rsa_test_key()).unwrap();
-        PrivateKey::new(KeypairData::Rsa(keypair), "rsa-test").unwrap()
+    /// rsa 0.10 public key built straight from the SSH public key components
+    fn rsa_public_key(key: &PrivateKey) -> rsa::PublicKey {
+        let public = key.public_key().key_data().rsa().unwrap();
+        let n = public.n.as_positive_bytes().unwrap();
+        let e = public.e.as_positive_bytes().unwrap();
+        rsa::PublicKey::new(
+            BoxedUint::from_be_slice(n, n.len() as u32 * 8).unwrap(),
+            BoxedUint::from_be_slice(e, e.len() as u32 * 8).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Verify with rsa 0.10 directly and with ssh-key's independent rsa 0.9 verifier
+    fn verify_rsa(
+        verifier: &impl rsa::signature::Verifier<rsa::pkcs1v15::Signature>,
+        key: &PrivateKey,
+        data: &[u8],
+        signature: &Signature,
+    ) -> bool {
+        let rsa_signature = rsa::pkcs1v15::Signature::try_from(signature.as_bytes()).unwrap();
+        let rsa10_ok = verifier.verify(data, &rsa_signature).is_ok();
+        let ssh_key_ok = Verifier::verify(key.public_key().key_data(), data, signature).is_ok();
+        assert_eq!(rsa10_ok, ssh_key_ok, "verifiers disagree");
+        rsa10_ok
     }
 
     fn ed25519_ssh_key() -> PrivateKey {
@@ -393,10 +444,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(signature.algorithm().as_str(), "rsa-sha2-256");
-        let rsa_signature = rsa::pkcs1v15::Signature::try_from(signature.as_bytes()).unwrap();
-        VerifyingKey::<Sha256>::new(rsa_test_key().to_public_key())
-            .verify(&data, &rsa_signature)
-            .unwrap();
+        let verifier = VerifyingKey::<Sha256>::new(rsa_public_key(&key));
+        assert!(verify_rsa(&verifier, &key, &data, &signature));
     }
 
     #[tokio::test]
@@ -411,13 +460,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(signature.algorithm().as_str(), "rsa-sha2-512");
-        let rsa_signature = rsa::pkcs1v15::Signature::try_from(signature.as_bytes()).unwrap();
-        let verifying_key = VerifyingKey::<Sha512>::new(rsa_test_key().to_public_key());
-        verifying_key.verify(&data, &rsa_signature).unwrap();
+        let verifier = VerifyingKey::<Sha512>::new(rsa_public_key(&key));
+        assert!(verify_rsa(&verifier, &key, &data, &signature));
         // Signature must cover the exact input bytes
         let mut tampered = data.clone();
         tampered[0] ^= 1;
-        assert!(verifying_key.verify(&tampered, &rsa_signature).is_err());
+        assert!(!verify_rsa(&verifier, &key, &tampered, &signature));
     }
 
     #[test]

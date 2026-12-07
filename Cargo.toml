@@ -41,6 +41,8 @@ bitwarden = { version = "2.1", features = ["secrets"] }
 uuid = { version = "1.21" }
 ssh-agent-lib = "0.6"
 ssh-key = { version = "0.6", features = ["std", "ed25519", "rsa"] }
+# Used directly for RSA signing: works around ssh-key 0.6.7 building RSA keys with wrong primes
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 #tokio = { version = "1.49", features = ["full"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "net", "signal"] }
 async-trait = "0.1"
@@ -50,6 +52,7 @@ serde_yaml = "0.9"
 dirs = "6.0"
 
 [dev-dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
 #tempfile = "3"
 #serial_test = "3"
 #predicates = "3.1.3"

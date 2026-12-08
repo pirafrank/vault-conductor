@@ -21,4 +21,4 @@ Files in this folder document how the codebase is structured and how the code wo
 
 ## Security
 
-- [SECURITY](../SECURITY.md) - Known dependency advisory, exposure context, and operational guidance
+- [SECURITY](../SECURITY.md) - Known dependency advisories, exposure context, and operational guidance

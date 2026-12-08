@@ -11,3 +11,12 @@ rustflags = ["-C", "linker-flavor=ld.lld"]
 
 [target.aarch64-unknown-linux-gnu]
 linker = "aarch64-linux-gnu-gcc"
+
+# Force curve25519-dalek's portable serial backend, never the AVX-512 one
+# (RUSTSEC-2026-0620). A `cfg(...)` target table is used instead of `build.rustflags`
+# because Cargo joins all matching `target.*.rustflags` entries (so this combines with
+# the musl table above), while `build.rustflags` would be ignored whenever a target
+# table matches. RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS still override all of this:
+# CI sets the same cfg per target via the "rustflags" field in matrix.jsonc.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg=curve25519_dalek_backend="serial"']

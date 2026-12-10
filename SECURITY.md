@@ -89,8 +89,8 @@ the Marvin Attack, for `rsa 0.9.10`. The fixed version is `rsa >= 0.10.0`.
 
 - `rsa 0.9.10` is pulled in by `ssh-key 0.6.7`, which `ssh-agent-lib 0.6` requires.
   The agent no longer uses it for RSA private-key operations: RSA signing is done
-  directly with `rsa 0.10.0`, which is not affected. In this agent, `ssh-key` uses
-  rsa 0.9 only for public-key verification, which handles no secret data.
+  directly with `rsa 0.10.0`, which is not affected. The agent does not call `rsa 0.9`
+  at runtime: `ssh-key` only parses keys, and the agent never verifies signatures.
   See [RSA signing fix](docs/RSA_SIGNING_FIX.md).
 - `rsa 0.10.0` is also used by Bitwarden's cryptographic dependencies.
 

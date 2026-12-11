@@ -5,16 +5,21 @@ on:
   pull_request:
     branches:
       - main
+      - release/**
+      - pre/**
     paths:
-      - '**/*.rs'
-      - '**/*.toml'
-      - '**/*.lock'
-      - '**/*.yml'
-      - '**/*.yaml'
+      - 'matrix.jsonc'
+      - 'Cross.toml'
+      - 'cross.toml'
+      - '.github/workflows/ci_cross.yml'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 env:
   BIN_NAME: vault-conductor
+
+permissions:
+  contents: read
 
 jobs:
   make_matrix:
@@ -53,6 +58,11 @@ jobs:
           # optional per-target `rustflags` from matrix.jsonc.
           rustflags: ${{ format('-D warnings {0}', matrix.rustflags) }}
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
       - name: Install cross-compilation tools
         uses: taiki-e/setup-cross-toolchain-action@v1
         if: ${{ matrix.builder == 'cargo' }}
@@ -64,10 +74,16 @@ jobs:
         run: cargo install cross
 
       - name: Build project using ${{ matrix.builder }}
-        run: ${{ matrix.builder }} build --target ${{ matrix.target }}
+        shell: bash
+        env:
+          BUILDER: ${{ matrix.builder }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          case "$BUILDER" in cargo|cross) ;; *) exit 1 ;; esac
+          "$BUILDER" build --target "$TARGET" --locked
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ env.BIN_NAME }}-${{ matrix.target }}
           path: target/${{ matrix.target }}/debug/${{ env.BIN_NAME }}${{ contains(matrix.target, 'windows') && '.exe' || '' }}

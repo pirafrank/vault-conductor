@@ -1,0 +1,35 @@
+name: CheckDocs
+run-name: Check docs on ${{ github.ref_name }}
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.rs'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '**/*.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check_docs:
+    name: Check docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+
+      - name: Setup just runner
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      - name: Check docs
+        run: just docs-verify-all

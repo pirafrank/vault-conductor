@@ -12,3 +12,15 @@ updates:
       security-updates:
         update-types: ["patch", "minor"]
 
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions-updates:
+        patterns:
+          - "*"  # Groups all GitHub Actions
+    ignore:
+      # v2 denies warnings via CARGO_BUILD_WARNINGS; skip until the project is ready for it.
+      - dependency-name: "actions-rust-lang/setup-rust-toolchain"
+

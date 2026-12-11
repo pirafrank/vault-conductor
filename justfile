@@ -103,6 +103,28 @@ clean:
 docs:
   cargo doc --no-deps --open
 
+# Verify that all public items have documentation
+docs-verify-public:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  cargo doc --no-deps 2> "$tmp"
+  if grep -q "warning\[missing_docs\]" "$tmp"; then
+    echo "Some public items are missing documentation"
+    exit 1
+  fi
+  echo "All public items have documentation"
+
+# Verify that all items have documentation
+docs-verify-all:
+  cargo clippy --all-targets --no-deps -- -D clippy::missing_docs_in_private_items
+
+# Verify MSRV from Cargo.toml
+msrv:
+  version=$(grep 'rust-version =' Cargo.toml | cut -d '=' -f2 | cut -d '"' -f2); \
+  cargo +"$version" check --all-targets --locked
+
 # Run benchmarks
 bench:
   cargo bench

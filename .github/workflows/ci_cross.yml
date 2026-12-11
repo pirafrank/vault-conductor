@@ -47,6 +47,11 @@ jobs:
 
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # This action exports RUSTFLAGS, which overrides every rustflags entry in
+          # .cargo/config.toml. Keep the action's default ("-D warnings") and append the
+          # optional per-target `rustflags` from matrix.jsonc.
+          rustflags: ${{ format('-D warnings {0}', matrix.rustflags) }}
 
       - name: Install cross-compilation tools
         uses: taiki-e/setup-cross-toolchain-action@v1

@@ -82,7 +82,9 @@ pushes.
 These automated checks reduce risk but do not replace keeping installations
 current or privately reporting vulnerabilities discovered by users.
 
-## Known Dependency Advisory
+## Known Dependency Advisories
+
+### RUSTSEC-2023-0071 (`rsa`)
 
 `cargo audit` reports [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html),
 the Marvin Attack, for `rsa 0.9.10`. The fixed version is `rsa >= 0.10.0`.
@@ -103,6 +105,48 @@ updates.
 
 Track the project-specific assessment and remediation work in
 [issue #13](https://github.com/pirafrank/vault-conductor/issues/13).
+
+### RUSTSEC-2026-0620 (`curve25519-dalek`)
+
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) is an
+arithmetic bug in the AVX-512 scalar multiplication backend of `curve25519-dalek`
+(fixed in `>= 5.1.0`). It only matters when that backend is compiled in and the
+CPU supports AVX-512 IFMA and VL. It does not affect the portable (serial) or AVX2
+backends, or non-x86 platforms.
+
+Two versions are in the dependency tree:
+
+- `curve25519-dalek 5.1.0`, through Bitwarden's `ed25519-dalek 3`: the fixed version.
+- `curve25519-dalek 4.1.3`, through `ssh-key 0.6.7` → `ed25519-dalek 2.2`, used for
+  Ed25519 SSH keys. No fixed 4.x release exists, so `cargo audit` keeps reporting it.
+  With a stable compiler (this project pins one in `rust-toolchain.toml`), 4.1.3
+  never selects its AVX-512 backend; that requires a nightly compiler.
+
+As an additional safeguard, x86_64 builds force the serial backend for both
+versions with `--cfg=curve25519_dalek_backend="serial"`:
+
+- in `.cargo/config.toml`, for local builds from a clone of this repository;
+- in `matrix.jsonc`, for the x86_64 targets of the release and cross-build workflows.
+  Those workflows set `RUSTFLAGS`, which overrides `.cargo/config.toml`, so the flag
+  is passed through each target's optional `rustflags` field.
+
+Release binaries up to and including v0.3.1 were built without this flag, but on
+generic x86_64 targets with a stable compiler. Under those conditions neither
+version compiles in the AVX-512 code, so those binaries are not expected to be
+affected. Rotating SSH keys is not needed because of this advisory.
+
+If you build from source yourself:
+
+- `RUSTFLAGS` (for example from a packaging tool such as `makepkg`) and
+  `CARGO_ENCODED_RUSTFLAGS` replace the flags in `.cargo/config.toml`. Add
+  `--cfg=curve25519_dalek_backend="serial"` to them yourself.
+- `cargo install` from crates.io does not read this repository's
+  `.cargo/config.toml`. A stable compiler with the default target CPU is not
+  affected; avoid nightly toolchains and `-C target-cpu=native` (or explicitly
+  enabled AVX-512 target features) unless you also pass the flag above.
+
+The `4.1.3` finding will go away once `ssh-agent-lib` moves to an `ssh-key`
+release built on `ed25519-dalek 3`.
 
 ## Disclosure Process
 

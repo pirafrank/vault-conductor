@@ -85,21 +85,21 @@ current or privately reporting vulnerabilities discovered by users.
 ## Known Dependency Advisory
 
 `cargo audit` reports [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html),
-the Marvin Attack, for two RSA versions in the dependency tree:
+the Marvin Attack, for `rsa 0.9.10`. The fixed version is `rsa >= 0.10.0`.
 
-- `rsa 0.9.10` through `ssh-key`, which the SSH agent uses to parse and sign
-  with configured private keys.
-- `rsa 0.10.0-rc.18` through Bitwarden's cryptographic dependencies. This is a
-  transitive dependency; Vault Conductor's Secrets Manager flow does not
-  directly expose an RSA decryption operation.
+- `rsa 0.9.10` is pulled in by `ssh-key 0.6.7`, which `ssh-agent-lib 0.6` requires.
+  The agent no longer uses it for RSA private-key operations: RSA signing is done
+  directly with `rsa 0.10.0`, which is not affected. The agent does not call `rsa 0.9`
+  at runtime: `ssh-key` only parses keys, and the agent never verifies signatures.
+  See [RSA signing fix](docs/RSA_SIGNING_FIX.md).
+- `rsa 0.10.0` is also used by Bitwarden's cryptographic dependencies.
 
-The advisory currently has no fixed version. It concerns timing leakage during
-RSA private-key operations and requires an attacker to observe many operations.
-The default owner-only socket permissions reduce local exposure, but do not
-remove the risk entirely. Prefer Ed25519 keys, avoid reusing RSA keys with
-remotely observable RSA services, and rerun `cargo audit` after dependency
-updates. We will revisit this advisory when a fixed RSA release or compatible
-dependency change becomes available.
+The advisory concerns timing leakage during RSA private-key operations and
+requires an attacker to observe many operations. The flagged `rsa 0.9.10` will
+disappear from the dependency tree once `ssh-agent-lib` moves to an `ssh-key`
+release built on `rsa 0.10`. Keep the default owner-only socket permissions,
+prefer Ed25519 keys where possible, and rerun `cargo audit` after dependency
+updates.
 
 Track the project-specific assessment and remediation work in
 [issue #13](https://github.com/pirafrank/vault-conductor/issues/13).

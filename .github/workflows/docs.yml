@@ -6,12 +6,24 @@ on:
     branches:
       - main
     paths:
+      - '.github/workflows/docs.yml'
+      - 'justfile'
       - '**/*.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'clippy.toml'
+      - 'rust-toolchain.toml'
   pull_request:
     branches:
       - main
     paths:
+      - '.github/workflows/docs.yml'
+      - 'justfile'
       - '**/*.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'clippy.toml'
+      - 'rust-toolchain.toml'
   workflow_dispatch:
 
 permissions:

@@ -107,13 +107,7 @@ docs:
 docs-verify-public:
   #!/usr/bin/env bash
   set -euo pipefail
-  tmp=$(mktemp)
-  trap 'rm -f "$tmp"' EXIT
-  cargo doc --no-deps 2> "$tmp"
-  if grep -q "warning\[missing_docs\]" "$tmp"; then
-    echo "Some public items are missing documentation"
-    exit 1
-  fi
+  RUSTDOCFLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-D missing_docs" cargo doc --no-deps
   echo "All public items have documentation"
 
 # Verify that all items have documentation

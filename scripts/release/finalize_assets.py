@@ -89,6 +89,17 @@ def finalize_assets(
 
     manifest_name = checksum_filename or f"{app_name}-{app_version}-checksums.txt"
 
+    resolved_input_dir = input_dir.resolve()
+    resolved_output_dir = output_dir.resolve()
+    if (
+        resolved_output_dir == resolved_input_dir
+        or resolved_output_dir in resolved_input_dir.parents
+    ):
+        raise ValueError(
+            "Output directory must not be the same as or contain input directory: "
+            f"input={input_dir}, output={output_dir}"
+        )
+
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

@@ -257,6 +257,43 @@ class FinalizeAssetsTests(unittest.TestCase):
                     app_version="0.3.1",
                 )
 
+    def test_finalize_assets_rejects_same_input_and_output_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_dir = tmp_path / "in"
+            in_dir.mkdir()
+            arch_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.tar.gz"
+            arch_path = in_dir / arch_name
+            arch_path.write_bytes(b"archive-content")
+
+            with self.assertRaises(ValueError):
+                finalize_assets.finalize_assets(
+                    input_dir=in_dir,
+                    output_dir=in_dir / ".",
+                    app_name="vault-conductor",
+                    app_version="0.3.1",
+                )
+            self.assertTrue(arch_path.is_file())
+
+    def test_finalize_assets_rejects_output_dir_containing_input_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "workspace"
+            in_dir = out_dir / "nested" / "in"
+            in_dir.mkdir(parents=True)
+            arch_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.tar.gz"
+            arch_path = in_dir / arch_name
+            arch_path.write_bytes(b"archive-content")
+
+            with self.assertRaises(ValueError):
+                finalize_assets.finalize_assets(
+                    input_dir=in_dir,
+                    output_dir=out_dir,
+                    app_name="vault-conductor",
+                    app_version="0.3.1",
+                )
+            self.assertTrue(arch_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

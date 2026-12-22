@@ -43,3 +43,15 @@ jobs:
 
       - name: Perform CI checks
         run: just ci
+
+      - name: Setup release script test environment
+        if: runner.os == 'Linux'
+        run: scripts/release/setup_venv.sh
+
+      - name: Run release script tests
+        if: runner.os == 'Linux'
+        run: scripts/release/run_tests.sh
+
+      - name: Validate release metadata schema
+        if: runner.os == 'Linux'
+        run: scripts/release/run_schema_validation.sh

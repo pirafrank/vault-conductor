@@ -1,0 +1,16 @@
+[project]
+name = "vault-conductor-release-scripts"
+version = "0.1.0"
+description = "Release metadata, asset finalization, and verification scripts for vault-conductor"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "jsonschema>=4.20",
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]

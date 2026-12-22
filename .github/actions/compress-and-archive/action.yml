@@ -1,0 +1,136 @@
+name: Compress and archive
+description: Package a release binary and documentation into a .tar.gz or .zip archive with a SHA-256 checksum file.
+
+inputs:
+  app-name:
+    description: Package name from Cargo.toml
+    required: true
+  app-version:
+    description: Package version from Cargo.toml
+    required: true
+  bin-name:
+    description: Binary filename (without .exe extension)
+    required: true
+  target:
+    description: Rust target triple
+    required: true
+  shacmd:
+    description: SHA-256 command ('sha256sum' or 'shasum -a 256')
+    required: true
+  output-dir:
+    description: Directory for staging and archive output
+    required: false
+    default: _temp
+
+outputs:
+  filename_base:
+    description: Base filename (<app-name>-<app-version>-<target>)
+    value: ${{ steps.archive.outputs.filename_base }}
+  binary_path:
+    description: Path to the compiled release binary
+    value: ${{ steps.archive.outputs.binary_path }}
+  archive_name:
+    description: Archive filename
+    value: ${{ steps.archive.outputs.archive_name }}
+  archive_path:
+    description: Path to the generated archive
+    value: ${{ steps.archive.outputs.archive_path }}
+  sha256_name:
+    description: Archive SHA-256 checksum filename
+    value: ${{ steps.archive.outputs.sha256_name }}
+  sha256_path:
+    description: Path to the generated SHA-256 checksum file
+    value: ${{ steps.archive.outputs.sha256_path }}
+  staging_dir:
+    description: Path to the staging directory containing packaged files
+    value: ${{ steps.archive.outputs.staging_dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Package binary and docs
+      id: archive
+      shell: bash
+      env:
+        APP_NAME: ${{ inputs.app-name }}
+        APP_VERSION: ${{ inputs.app-version }}
+        BIN_NAME: ${{ inputs.bin-name }}
+        TARGET: ${{ inputs.target }}
+        SHACMD: ${{ inputs.shacmd }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+
+        case "$SHACMD" in
+          "sha256sum")
+            SHA_ARGS=(sha256sum)
+            ;;
+          "shasum -a 256")
+            SHA_ARGS=(shasum -a 256)
+            ;;
+          *)
+            echo "ERROR: Unsupported shacmd: $SHACMD" >&2
+            exit 1
+            ;;
+        esac
+
+        FILENAME_BASE="${APP_NAME}-${APP_VERSION}-${TARGET}"
+        STAGING_DIR="${OUTPUT_DIR}/release"
+        rm -rf "$STAGING_DIR"
+        mkdir -p "$STAGING_DIR"
+
+        for doc in LICENSE README.md CHANGELOG.md SECURITY.md; do
+          if [[ ! -f "$doc" ]]; then
+            echo "ERROR: Required release doc missing: $doc" >&2
+            exit 1
+          fi
+          cp "$doc" "$STAGING_DIR/"
+        done
+
+        if [[ "$RUNNER_OS" == "Windows" || "$TARGET" == *windows* ]]; then
+          BINARY_PATH="target/${TARGET}/release/${BIN_NAME}.exe"
+          ARCHIVE_NAME="${FILENAME_BASE}.zip"
+          if [[ ! -f "$BINARY_PATH" ]]; then
+            echo "ERROR: Release binary not found: $BINARY_PATH" >&2
+            exit 1
+          fi
+          cp "$BINARY_PATH" "$STAGING_DIR/"
+          (
+            cd "$STAGING_DIR"
+            7z a -tzip "../${ARCHIVE_NAME}" ./* > /dev/null
+          )
+        else
+          BINARY_PATH="target/${TARGET}/release/${BIN_NAME}"
+          ARCHIVE_NAME="${FILENAME_BASE}.tar.gz"
+          if [[ ! -f "$BINARY_PATH" ]]; then
+            echo "ERROR: Release binary not found: $BINARY_PATH" >&2
+            exit 1
+          fi
+          cp -p "$BINARY_PATH" "$STAGING_DIR/"
+          (
+            cd "$STAGING_DIR"
+            tar -czf "../${ARCHIVE_NAME}" ./*
+          )
+        fi
+
+        ARCHIVE_PATH="${OUTPUT_DIR}/${ARCHIVE_NAME}"
+        SHA256_NAME="${ARCHIVE_NAME}.sha256"
+        SHA256_PATH="${OUTPUT_DIR}/${SHA256_NAME}"
+
+        (
+          cd "$OUTPUT_DIR"
+          "${SHA_ARGS[@]}" "$ARCHIVE_NAME" > "$SHA256_NAME"
+        )
+
+        {
+          echo "filename_base=${FILENAME_BASE}"
+          echo "binary_path=${BINARY_PATH}"
+          echo "archive_name=${ARCHIVE_NAME}"
+          echo "archive_path=${ARCHIVE_PATH}"
+          echo "sha256_name=${SHA256_NAME}"
+          echo "sha256_path=${SHA256_PATH}"
+          echo "staging_dir=${STAGING_DIR}"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "Created archive: ${ARCHIVE_PATH}"
+        echo "Created checksum: ${SHA256_PATH}"

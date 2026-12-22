@@ -1,0 +1,34 @@
+name: Match version check
+description: Verify that the pushed Git tag matches the Cargo.toml package version.
+
+inputs:
+  app-version:
+    description: Package version read from Cargo.toml
+    required: true
+  ref:
+    description: Git ref to validate (defaults to github.ref)
+    required: false
+    default: ${{ github.ref }}
+
+runs:
+  using: composite
+  steps:
+    - name: Verify tag matches Cargo.toml version
+      shell: bash
+      env:
+        APP_VERSION: ${{ inputs.app-version }}
+        GIT_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        if [[ "$GIT_REF" != refs/tags/* ]]; then
+          echo "Skipping tag version check for non-tag ref: $GIT_REF"
+          exit 0
+        fi
+        TAG="${GIT_REF#refs/tags/}"
+        TAG="${TAG#v}"
+        echo "Extracted tag version for comparison: $TAG"
+        if [[ "$APP_VERSION" != "$TAG" ]]; then
+          echo "ERROR: version in Cargo.toml ($APP_VERSION) does not match the pushed tag ($TAG)" >&2
+          exit 1
+        fi
+        echo "Tag version matches Cargo.toml version ($APP_VERSION)."

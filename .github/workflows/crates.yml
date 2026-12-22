@@ -6,8 +6,6 @@ on:
     workflows: ["Release"]
     types:
       - completed
-    branches:
-      - main
   workflow_dispatch:
     inputs:
       tag:

@@ -20,6 +20,7 @@ jobs:
   publish:
     name: Publish crate
     runs-on: ubuntu-latest
+    environment: publish-crates
     # Only run if the Release workflow succeeded and was triggered by a tag
     if: >
       (github.event_name == 'workflow_run' &&

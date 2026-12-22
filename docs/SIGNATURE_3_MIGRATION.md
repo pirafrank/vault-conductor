@@ -1,8 +1,8 @@
 # Migrating to `signature` 3.0 – analysis and plan
 
-Status: **deferred**. The project stays on `signature = "2.2"` until `ssh-agent-lib` supports `ssh-key` 0.7.
+Status: **deferred**. The project stays on `signature = "2.2"` until a **stable** `ssh-agent-lib` `0.7.0` release is published (built on `ssh-key` 0.7).
 
-Last reviewed: 2026-12-10.
+Last reviewed: 2026-12-22.
 
 ## Background
 
@@ -18,7 +18,7 @@ note: there are multiple different versions of crate `signature` in the dependen
 - The app uses `signature::Signer` only to call `ssh_key::PrivateKey::try_sign` (`src/bitwarden/agent.rs`).
 - `ssh-key` 0.6.7 implements the **2.x** `Signer` trait. Importing the 3.0 trait gives a different trait, so the method isn't found.
 - `ssh-key` 0.6 does not re-export `signature`, and has no inherent sign method that avoids the trait.
-- `ssh-agent-lib` 0.6.0 is the newest release and exposes `ssh-key` 0.6 types in its API. `ssh-key` itself now has a stable 0.7.0 (built on `signature` 3 and `rsa` 0.10), but the agent library does not use it yet.
+- `ssh-agent-lib` 0.6.0 is the newest **stable** release and exposes `ssh-key` 0.6 types in its API. A pre-release `ssh-agent-lib` `0.7.0-rc.0` (published 2026-12-21, MSRV `1.88`) now exists and builds on `ssh-key` `^0.7` (stable `0.7.1` is out as of 2026-12-20), `ssh-encoding` `^0.4`, and `signature` `^3`, but stable `0.7.0` has not been released yet.
 - The Bitwarden SDK 3.0.0 crates already use `signature` 3.0.0 (via `ed25519-dalek` 3 / `ed25519` 3, the new RustCrypto generation). Both versions coexist in `Cargo.lock`; that is harmless.
 
 ## Current state
@@ -30,8 +30,19 @@ Since this analysis, RSA signing in `src/bitwarden/agent.rs` no longer goes thro
 ## Security implications of staying on 2.2
 
 - `signature` is a trait-only crate (no cryptography), so the version itself has no direct security effect. No advisory is reported against `signature` by `cargo audit` (checked 2026-12-10).
-- Real exposure: the `ssh-key` 0.6 stack (`ecdsa` 0.16, `p256` 0.13, `rsa` 0.9, `ed25519-dalek` 2.x) receives fixes more slowly now that the ecosystem moves to the new generation. Two advisories are currently tied to it: RUSTSEC-2023-0071 (`rsa` 0.9, mitigated in the agent, see [SECURITY](../SECURITY.md)) and RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3 via `ed25519-dalek` 2.x).
+- **No urgent security exposure on `main`:** although `cargo audit` still reports two advisories tied to the `ssh-key` 0.6 stack (`ecdsa` 0.16, `p256` 0.13, `rsa` 0.9, `ed25519-dalek` 2.x), both are already mitigated in practice:
+  - `RUSTSEC-2023-0071` (`rsa` 0.9.10): RSA signing runs directly on constant-time `rsa` 0.10, and the agent does not call `rsa` 0.9 at runtime (see [SECURITY](../SECURITY.md)).
+  - `RUSTSEC-2026-0620` (`curve25519-dalek` 4.1.3 via `ed25519-dalek` 2.x): the affected AVX-512 backend is not enabled on stable `rustc` (pinned in `rust-toolchain.toml`) and is explicitly disabled on x86_64 builds with `--cfg=curve25519_dalek_backend="serial"` (see [SECURITY](../SECURITY.md)).
 - Cost of two `signature` versions: slightly longer compile time and bigger binary.
+
+## Why wait for stable `ssh-agent-lib` `0.7.0` instead of `0.7.0-rc.0`
+
+Although `vault-conductor` is a binary crate (no public library API leaking pre-release types), shipping a stable release such as `vault-conductor` 0.4.0 on `ssh-agent-lib` `0.7.0-rc.0` is not worth the churn:
+
+- **No urgent security exposure on `main`** (both advisories above are already mitigated in practice).
+- **Very fresh pre-release:** `0.7.0-rc.0` was published on 2026-12-21 with no GitHub release notes yet. If upstream ships further release candidates or API/behavior tweaks before `0.7.0` final, it would force unnecessary follow-up releases.
+- **Clean release hygiene:** avoids introducing a pre-release SSH-agent protocol dependency into stable releases and SBOMs when there is no active runtime bug or unmitigated vulnerability to fix.
+- **MSRV bump:** `ssh-agent-lib` `0.7.0-rc.0` raises the required Rust version to `1.88` (from `1.85.0`). Waiting lets the stable integration happen cleanly once `0.7.0` lands.
 
 ## Options considered
 
@@ -45,11 +56,11 @@ Since this analysis, RSA signing in `src/bitwarden/agent.rs` no longer goes thro
 
 ## Blocker
 
-`ssh-agent-lib` has not released a version built on `ssh-key` 0.7 (latest: 0.6.0, released 2026-05-21; checked 2026-12-10). Upstream: <https://github.com/wiktor-k/ssh-agent-lib>. No issue/PR for `ssh-key` 0.7 was found; consider opening one.
+`ssh-agent-lib` has not yet published a **stable** release built on `ssh-key` 0.7 (latest stable: `0.6.0`, released 2026-05-21; latest pre-release: `0.7.0-rc.0`, released 2026-12-21; checked 2026-12-22). Upstream: <https://github.com/wiktor-k/ssh-agent-lib>.
 
 ## Trigger to resume
 
-A published `ssh-agent-lib` release depending on `ssh-key` 0.7 (stable `ssh-key` 0.7.0 is already out). Check:
+A published **stable** `ssh-agent-lib` `0.7.0` (or newer) release depending on `ssh-key` 0.7 (stable `ssh-key` 0.7.1 is already out). Check:
 
 ```bash
 cargo info ssh-key
@@ -61,14 +72,16 @@ cargo search ssh-key
 
 1. Branch `chore/ssh-key-0.7`. Run `just pre-commit` and `just pre-push` first for a clean baseline.
 2. In `Cargo.toml`:
-   - `ssh-agent-lib` -> new release
-   - `ssh-key` -> 0.7 (keep features `std`, `ed25519`, `rsa`)
+   - `rust-version` -> `"1.88.0"` (required by `ssh-agent-lib` 0.7; verify exact MSRV of the stable release)
+   - `ssh-agent-lib` -> stable `0.7.x` release
+   - `ssh-key` -> `0.7` (keep features `std`, `ed25519`, `rsa`)
    - `signature` -> `"3.0"`
+   - Update `[dev-dependencies]` (`ssh-key = "0.7"` with `getrandom` and `rand_core = "0.10"`)
 3. `cargo update`, then confirm a single `signature` version where expected:
    `cargo tree -d | grep -A3 signature` (ideally only 3.x).
-4. `cargo build` and fix API changes, mainly in `src/bitwarden/agent.rs` (`Signer`/`try_sign`, `PrivateKey`, `Signature`, `PublicCredential`, `AgentError`) and key parsing in `src/bitwarden/`. Read the `ssh-key` 0.7 and `ssh-agent-lib` changelogs first.
-   - `ssh-key` 0.7.0 builds RSA keys from `p` and `q` correctly and uses `rsa` 0.10. Re-run the RSA tests against `ssh_key::PrivateKey::try_sign`; if they pass, remove the `rsa_private_key()` / `sign_rsa()` workaround and the direct `rsa` dependency, but keep honouring the RSA SHA-256/512 sign flags.
-   - `cargo audit` should then no longer report `rsa` 0.9.10 (RUSTSEC-2023-0071).
+4. `cargo build` and fix API changes, mainly in `src/bitwarden/agent.rs` (`Signer`/`try_sign`, `PrivateKey`, `Signature`, `PublicCredential`, `AgentError`) and key parsing in `src/bitwarden/`. Read the `ssh-key` 0.7 and `ssh-agent-lib` 0.7 changelogs first (including `Session::extension` default behavior and `Session::unknown_message`).
+   - `ssh-key` 0.7 builds RSA keys from `p` and `q` correctly and uses `rsa` 0.10, and implements `signature::Signer<Signature>` for `(&RsaKeypair, Option<HashAlg>)`. Re-run the RSA tests against `ssh-key` directly; if they pass, remove the `rsa_private_key()` / `sign_rsa()` workaround and the direct `rsa` dependency, while keeping the RSA SHA-256/512 sign flag handling (and the 2048-bit minimum check if not enforced upstream).
+   - `cargo audit` should then no longer report `rsa` 0.9.10 (RUSTSEC-2023-0071) or `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620).
 5. Behaviour parity checks (must not change):
    - Ed25519 and RSA keys sign requests identically; RSA signature flags (SHA-256/512) still honoured.
    - Raw SSH-agent signature format returned (not OpenSSH `SshSig`).

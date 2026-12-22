@@ -84,6 +84,15 @@ current or privately reporting vulnerabilities discovered by users.
 
 ## Known Dependency Advisories
 
+There is **no urgent security exposure on `main`** (or in `vault-conductor` 0.4.0)
+from the two advisories listed below: both are already mitigated in practice.
+Upstream `ssh-agent-lib` published a pre-release (`0.7.0-rc.0`, 2026-12-21) built
+on `ssh-key` 0.7, which will remove both flagged transitive dependencies once
+adopted. Rather than shipping a stable release on a brand-new pre-release
+dependency (which also raises MSRV to `1.88`), `vault-conductor` will integrate
+`ssh-agent-lib` `0.7.0` once its **stable** release is published. See
+[SIGNATURE_3_MIGRATION](docs/SIGNATURE_3_MIGRATION.md) for details.
+
 ### RUSTSEC-2023-0071 (`rsa`)
 
 `cargo audit` reports [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html),

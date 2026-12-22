@@ -325,9 +325,9 @@ chore: update dependencies
 
 ## Toolchain
 
-- **Rust version**: 1.91 (from rust-toolchain.toml)
+- **Rust version**: 1.99.1 (pinned in rust-toolchain.toml; MSRV is 1.85.0 per `rust-version` in Cargo.toml)
 - **Edition**: 2021
-- **Components**: rustfmt, clippy, llvm-tools-preview
+- **Components**: rustfmt, clippy, llvm-tools-preview, rust-analyzer
 - **Targets**: Linux (gnu/musl), macOS, FreeBSD
 
 ## Dependencies

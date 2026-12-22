@@ -294,6 +294,78 @@ class FinalizeAssetsTests(unittest.TestCase):
                 )
             self.assertTrue(arch_path.is_file())
 
+    def test_finalize_assets_rejects_manifest_matching_collected_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_dir = tmp_path / "in"
+            out_dir = tmp_path / "out"
+            in_dir.mkdir()
+            arch_bytes = b"archive-content"
+            (in_dir / "app.zip").write_bytes(arch_bytes)
+            (in_dir / "metadata.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "app.zip"):
+                finalize_assets.finalize_assets(
+                    input_dir=in_dir,
+                    output_dir=out_dir,
+                    app_name="vault-conductor",
+                    app_version="0.3.1",
+                    checksum_filename="app.zip",
+                    verify=False,
+                )
+            self.assertEqual((in_dir / "app.zip").read_bytes(), arch_bytes)
+            self.assertEqual((out_dir / "app.zip").read_bytes(), arch_bytes)
+
+    def test_finalize_assets_rejects_relative_manifest_matching_collected_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_dir = tmp_path / "in"
+            out_dir = tmp_path / "out"
+            in_dir.mkdir()
+            arch_bytes = b"archive-content"
+            (in_dir / "app.zip").write_bytes(arch_bytes)
+            (in_dir / "metadata.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "app.zip"):
+                finalize_assets.finalize_assets(
+                    input_dir=in_dir,
+                    output_dir=out_dir,
+                    app_name="vault-conductor",
+                    app_version="0.3.1",
+                    checksum_filename="./app.zip",
+                    verify=False,
+                )
+            self.assertEqual((in_dir / "app.zip").read_bytes(), arch_bytes)
+            self.assertEqual((out_dir / "app.zip").read_bytes(), arch_bytes)
+
+    def test_finalize_assets_allows_distinct_manifest_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_dir = tmp_path / "in"
+            out_dir = tmp_path / "out"
+            in_dir.mkdir()
+            arch_bytes = b"archive-content"
+            meta_bytes = b'{"ok": true}\n'
+            (in_dir / "app.zip").write_bytes(arch_bytes)
+            (in_dir / "metadata.json").write_bytes(meta_bytes)
+
+            manifest = finalize_assets.finalize_assets(
+                input_dir=in_dir,
+                output_dir=out_dir,
+                app_name="vault-conductor",
+                app_version="0.3.1",
+                checksum_filename="custom-checksums.txt",
+                verify=False,
+            )
+            self.assertEqual(manifest.name, "custom-checksums.txt")
+            self.assertEqual((out_dir / "app.zip").read_bytes(), arch_bytes)
+            lines = manifest.read_text(encoding="utf-8").strip().splitlines()
+            expected = [
+                f"{sha256_bytes(arch_bytes)}  app.zip",
+                f"{sha256_bytes(meta_bytes)}  metadata.json",
+            ]
+            self.assertEqual(lines, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

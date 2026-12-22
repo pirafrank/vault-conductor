@@ -122,6 +122,12 @@ def finalize_assets(
     if not any(is_archive(name) for name in copied):
         raise ValueError(f"No release archives ({', '.join(ARCHIVE_SUFFIXES)}) found in {input_dir}")
 
+    manifest_path = output_dir / manifest_name
+    if manifest_path.resolve() in {path.resolve() for path in copied.values()}:
+        raise ValueError(
+            f"Checksum manifest filename conflicts with collected release asset: {manifest_name}"
+        )
+
     if verify:
         verify_sidecar_checksums(output_dir)
 
@@ -135,7 +141,6 @@ def finalize_assets(
     if not manifest_entries:
         raise ValueError("No eligible files found to include in checksum manifest")
 
-    manifest_path = output_dir / manifest_name
     manifest_path.write_text("\n".join(manifest_entries) + "\n", encoding="utf-8")
     return manifest_path
 

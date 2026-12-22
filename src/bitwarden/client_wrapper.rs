@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::bitwarden::agent::{BitwardenAgent, SecretData, SecretFetcher};
 use crate::config::Config;
 
-// Real implementation wrapper - needs to be Clone
+/// Cloneable wrapper around the Bitwarden SDK [`Client`].
 #[derive(Clone)]
 pub struct BitwardenClientWrapper(Arc<Client>);
 
@@ -48,6 +48,7 @@ impl SecretFetcher for BitwardenClientWrapper {
     }
 }
 
+/// Authenticates with Bitwarden, binds the SSH agent socket, and serves requests until signaled.
 pub async fn start_agent_foreground(config_file: Option<String>) -> Result<()> {
     let socket_path = get_socket_file_path();
     // Remove existing socket if it exists

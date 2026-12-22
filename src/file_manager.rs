@@ -12,7 +12,7 @@ fn get_pid_file_path() -> PathBuf {
     PathBuf::from(format!("/tmp/vc-{}-ssh-agent.pid", username))
 }
 
-// Socket setup
+/// Get the Unix domain socket file path.
 pub fn get_socket_file_path() -> PathBuf {
     let username = std::env::var("USER")
         .context("Failed to get username")
@@ -62,6 +62,7 @@ fn remove_socket_file() -> Result<()> {
     Ok(())
 }
 
+/// Remove both the PID and socket files if they exist.
 pub fn cleanup_files() -> Result<()> {
     remove_pid_file()?;
     remove_socket_file()?;

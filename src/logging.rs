@@ -3,7 +3,9 @@ use env_logger::Builder;
 use std::fs;
 use std::path::PathBuf;
 
+/// Directory name used for storing application logs.
 const LOG_DIRNAME: &str = env!("CARGO_PKG_NAME");
+/// Filename of the agent log file.
 const LOG_FILENAME: &str = "vault-conductor.log";
 
 /// Get the platform-specific log directory path

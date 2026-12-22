@@ -21,6 +21,7 @@ use uuid::Uuid;
 /// Minimum RSA modulus size accepted for signing (same limit enforced by `ssh-key`)
 const RSA_MIN_KEY_SIZE_BITS: usize = 2048;
 
+/// Builds an `AgentError` from a displayable error message.
 fn agent_error(message: impl Display) -> AgentError {
     AgentError::other(Box::new(std::io::Error::other(message.to_string())))
 }
@@ -120,26 +121,33 @@ fn sign_data(key: &PrivateKey, data: &[u8], flags: u32) -> Result<Signature, Age
 
 /// Struct that holds both secret key and value
 pub struct SecretData {
+    /// Human-readable secret name used as the SSH key comment.
     pub name: String,
+    /// Secret value containing the OpenSSH-formatted private key.
     pub value: String,
 }
 
-// 1. Define a trait for fetching secrets
+/// Trait for fetching secrets by UUID from a backing store.
 #[async_trait]
 pub trait SecretFetcher: Send + Sync + 'static {
     async fn get_secret(&self, id: Uuid) -> Result<SecretData>;
 }
 
-// 2. The Agent logic now relies on the trait, not the concrete Client
+/// SSH agent implementation that lazily loads keys via a [`SecretFetcher`].
 #[derive(Clone)]
 pub struct BitwardenAgent<F: SecretFetcher + Clone> {
+    /// Backing secret fetcher shared across agent sessions.
     fetcher: Arc<F>,
+    /// Configured Bitwarden secret IDs to expose as SSH identities.
     secret_ids: Vec<Uuid>,
+    /// Cached parsed private keys indexed by position in `secret_ids`.
     cached_keys: Arc<Mutex<Vec<Option<PrivateKey>>>>,
+    /// Cached secret names indexed by position in `secret_ids`.
     cached_key_names: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl<F: SecretFetcher + Clone> BitwardenAgent<F> {
+    /// Creates a new agent for the given secret fetcher and secret IDs.
     pub fn new(fetcher: Arc<F>, secret_ids: Vec<Uuid>) -> Self {
         let count = secret_ids.len();
         Self {
@@ -150,6 +158,7 @@ impl<F: SecretFetcher + Clone> BitwardenAgent<F> {
         }
     }
 
+    /// Returns the parsed private key at `index`, fetching and caching it on first access.
     async fn get_private_key(&self, index: usize) -> Result<PrivateKey, AgentError> {
         // Check Cache
         {
@@ -189,6 +198,7 @@ impl<F: SecretFetcher + Clone> BitwardenAgent<F> {
         Ok(key)
     }
 
+    /// Returns the cached secret name for `index`, or a default placeholder if unavailable.
     fn get_cached_key_name(&self, index: usize) -> String {
         let cache = self.cached_key_names.lock().unwrap();
         // write a placeholder key name to be shown as key comment

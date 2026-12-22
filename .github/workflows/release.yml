@@ -20,42 +20,22 @@ jobs:
     name: Check version
     runs-on: ubuntu-latest
     outputs:
-      APP_NAME: ${{ steps.name.outputs.name }}
-      APP_VERSION: ${{ steps.version.outputs.version }}
+      APP_NAME: ${{ steps.info.outputs.app_name }}
+      APP_VERSION: ${{ steps.info.outputs.app_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Get app name
-        id: name
-        shell: bash
-        run: |
-          APP_NAME=$(grep -m1 -oP '(?<=name = ")[^"]*' Cargo.toml)
-          echo "name=$APP_NAME"
-          echo "name=$APP_NAME" >> $GITHUB_OUTPUT
 
-      - name: Get app version
-        id: version
-        shell: bash
-        run: |
-          APP_VERSION=$(grep -m1 -oP '(?<=version = ")[^"]*' Cargo.toml)
-          echo "version=$APP_VERSION"
-          echo "version=$APP_VERSION" >> $GITHUB_OUTPUT
+      - name: Get package info
+        id: info
+        uses: ./.github/actions/get-info
 
       - name: Match version check
         if: startsWith(github.ref, 'refs/tags/')
-        id: match_version_check
-        shell: bash
-        run: |
-          APP_VERSION="${{ steps.version.outputs.version }}"
-          TAG=$(echo "${{ github.ref }}" | sed -e 's,.*/\(.*\),\1,')
-          if [[ $TAG == v* ]]; then
-            TAG=${TAG:1}
-          fi
-          echo "Extracted tag for comparison: $TAG"
-          if [[ $APP_VERSION != $TAG ]]; then
-            echo "ERROR: version in Cargo.toml ($APP_VERSION) does not match the pushed tag ($TAG)"
-            exit 1
-          fi
+        uses: ./.github/actions/match-version-check
+        with:
+          app-version: ${{ steps.info.outputs.app_version }}
+          ref: ${{ github.ref }}
 
   make_matrix:
     permissions:
@@ -78,6 +58,8 @@ jobs:
   build_release:
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     name: Build release
     needs: [ checks, make_matrix ]
     runs-on: ${{ matrix.os }}
@@ -96,8 +78,10 @@ jobs:
           # optional per-target `rustflags` from matrix.jsonc.
           rustflags: ${{ format('-D warnings {0}', matrix.rustflags) }}
 
-      - name: Setup just runner
-        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
 
       - name: Install cross-compilation tools
         uses: taiki-e/setup-cross-toolchain-action@12b7ad4acfa95a1476779d6c06699b96ec1691f8 # v1
@@ -108,6 +92,17 @@ jobs:
       - name: Install cross toolchain
         if: ${{ matrix.builder == 'cross' }}
         run: cargo install cross --version 0.2.5 --locked
+
+      - name: Prepare cross build environment metadata
+        if: ${{ matrix.builder == 'cross' }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/build_environment.py prepare-cross \
+            --target "$TARGET" \
+            --output _temp/cross-context.json
 
       - name: Build for release using ${{ matrix.builder }}
         shell: bash
@@ -120,37 +115,92 @@ jobs:
 
       - name: Compress and archive
         id: archive
+        uses: ./.github/actions/compress-and-archive
+        with:
+          app-name: ${{ needs.checks.outputs.APP_NAME }}
+          app-version: ${{ needs.checks.outputs.APP_VERSION }}
+          bin-name: ${{ env.BIN_NAME }}
+          target: ${{ matrix.target }}
+          shacmd: ${{ matrix.shacmd }}
+
+      - name: Prepare SBOM input directory
         shell: bash
         run: |
-          mkdir -p _temp/release
-          FILENAMEBASE="${{ needs.checks.outputs.APP_NAME }}-${{ needs.checks.outputs.APP_VERSION }}-${{ matrix.target }}"
-          cp LICENSE README.md CHANGELOG.md _temp/release/
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp target/${{ matrix.target }}/release/${{ env.BIN_NAME }}.exe _temp/release/
-            cd _temp/release
-            7z a -tzip ../${FILENAMEBASE}.zip *
-            echo "archive_name=${FILENAMEBASE}.zip" >> $GITHUB_OUTPUT
-            echo "archive_path=_temp/${FILENAMEBASE}.zip" >> $GITHUB_OUTPUT
-            # Generate SHA256 checksum for the compressed archive
-            cd ..
-            ${{ matrix.shacmd }} ${FILENAMEBASE}.zip > ${FILENAMEBASE}.zip.sha256
-            echo "sha256_name=${FILENAMEBASE}.zip.sha256" >> $GITHUB_OUTPUT
-            echo "sha256_path=_temp/${FILENAMEBASE}.zip.sha256" >> $GITHUB_OUTPUT
-          else
-            cp target/${{ matrix.target }}/release/${{ env.BIN_NAME }} _temp/release/
-            cd _temp/release
-            tar -czvf ../${FILENAMEBASE}.tar.gz * > /dev/null
-            echo "archive_name=${FILENAMEBASE}.tar.gz" >> $GITHUB_OUTPUT
-            echo "archive_path=_temp/${FILENAMEBASE}.tar.gz" >> $GITHUB_OUTPUT
-            # Generate SHA256 checksum for the compressed archive
-            cd ..
-            ${{ matrix.shacmd }} ${FILENAMEBASE}.tar.gz > ${FILENAMEBASE}.tar.gz.sha256
-            echo "sha256_name=${FILENAMEBASE}.tar.gz.sha256" >> $GITHUB_OUTPUT
-            echo "sha256_path=_temp/${FILENAMEBASE}.tar.gz.sha256" >> $GITHUB_OUTPUT
-          fi
+          set -euo pipefail
+          rm -rf _sbom
+          mkdir -p _sbom
+          cp Cargo.toml Cargo.lock _sbom/
 
-      - name: Upload artifact
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: _sbom
+          format: spdx-json
+          output-file: _temp/${{ steps.archive.outputs.filename_base }}.spdx.json
+          syft-version: v1.55.0
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Collect build environment metadata
+        shell: bash
+        env:
+          APP_NAME: ${{ needs.checks.outputs.APP_NAME }}
+          APP_VERSION: ${{ needs.checks.outputs.APP_VERSION }}
+          BIN_NAME: ${{ env.BIN_NAME }}
+          TARGET: ${{ matrix.target }}
+          BUILDER: ${{ matrix.builder }}
+          BINARY_PATH: ${{ steps.archive.outputs.binary_path }}
+          ARCHIVE_PATH: ${{ steps.archive.outputs.archive_path }}
+          FILENAME_BASE: ${{ steps.archive.outputs.filename_base }}
+        run: |
+          set -euo pipefail
+          args=(
+            --app-name "$APP_NAME"
+            --app-version "$APP_VERSION"
+            --bin-name "$BIN_NAME"
+            --target "$TARGET"
+            --builder "$BUILDER"
+            --binary-path "$BINARY_PATH"
+            --archive-path "$ARCHIVE_PATH"
+            --sbom-path "_temp/${FILENAME_BASE}.spdx.json"
+            --output "_temp/${FILENAME_BASE}.build-environment.json"
+          )
+          if [[ "$BUILDER" == "cross" ]]; then
+            args+=(--cross-context _temp/cross-context.json)
+          fi
+          python3 scripts/release/build_environment.py collect "${args[@]}"
+
+      - name: Attest binary and archive provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ${{ steps.archive.outputs.binary_path }}
+            ${{ steps.archive.outputs.archive_path }}
+
+      - name: Attest binary and archive SBOM
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ${{ steps.archive.outputs.binary_path }}
+            ${{ steps.archive.outputs.archive_path }}
+          sbom-path: _temp/${{ steps.archive.outputs.filename_base }}.spdx.json
+
+      - name: Verify provenance and SBOM attestations
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BINARY_PATH: ${{ steps.archive.outputs.binary_path }}
+          ARCHIVE_PATH: ${{ steps.archive.outputs.archive_path }}
+        run: |
+          set -euo pipefail
+          for subject in "$BINARY_PATH" "$ARCHIVE_PATH"; do
+            gh attestation verify "$subject" --repo "$REPOSITORY"
+            gh attestation verify "$subject" --repo "$REPOSITORY" \
+              --predicate-type https://spdx.dev/Document/v2.3
+          done
+
+      - name: Upload archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.archive.outputs.archive_name }}
@@ -159,12 +209,105 @@ jobs:
           retention-days: 1
           compression-level: 0  # no compression
 
-      - name: Upload artifact checksum
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload archive checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.archive.outputs.sha256_name }}
           path: ${{ steps.archive.outputs.sha256_path }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0  # no compression
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.archive.outputs.filename_base }}.spdx.json
+          path: _temp/${{ steps.archive.outputs.filename_base }}.spdx.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0  # no compression
+
+      - name: Upload build environment metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.archive.outputs.filename_base }}.build-environment.json
+          path: _temp/${{ steps.archive.outputs.filename_base }}.build-environment.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0  # no compression
+
+  finalize_release_assets:
+    permissions:
+      contents: read
+      id-token: write
+    name: Finalize and sign release assets
+    runs-on: ubuntu-latest
+    needs: [ checks, build_release ]
+    environment: release-signing
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - name: Assemble and verify checksum manifest
+        shell: bash
+        env:
+          APP_NAME: ${{ needs.checks.outputs.APP_NAME }}
+          APP_VERSION: ${{ needs.checks.outputs.APP_VERSION }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/finalize_assets.py \
+            --input-dir artifacts \
+            --output-dir finalized \
+            --app-name "$APP_NAME" \
+            --app-version "$APP_VERSION"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign checksum manifest with Cosign
+        shell: bash
+        env:
+          APP_NAME: ${{ needs.checks.outputs.APP_NAME }}
+          APP_VERSION: ${{ needs.checks.outputs.APP_VERSION }}
+        run: |
+          set -euo pipefail
+          MANIFEST="finalized/${APP_NAME}-${APP_VERSION}-checksums.txt"
+          BUNDLE="${MANIFEST}.sigstore.json"
+          cosign sign-blob --yes --bundle "$BUNDLE" "$MANIFEST"
+
+      - name: Verify checksum manifest signature and hashes
+        shell: bash
+        env:
+          APP_NAME: ${{ needs.checks.outputs.APP_NAME }}
+          APP_VERSION: ${{ needs.checks.outputs.APP_VERSION }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          MANIFEST_NAME="${APP_NAME}-${APP_VERSION}-checksums.txt"
+          MANIFEST="finalized/${MANIFEST_NAME}"
+          BUNDLE="${MANIFEST}.sigstore.json"
+          cosign verify-blob \
+            --bundle "$BUNDLE" \
+            --certificate-identity "https://github.com/${WORKFLOW_REF}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$MANIFEST"
+          (
+            cd finalized
+            sha256sum --check "$MANIFEST_NAME"
+          )
+
+      - name: Upload finalized release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: finalized-release-assets
+          path: finalized/*
           if-no-files-found: error
           retention-days: 1
           compression-level: 0  # no compression
@@ -174,27 +317,41 @@ jobs:
       contents: write
     name: Release
     runs-on: ubuntu-latest
-    needs: build_release
+    needs: [ checks, finalize_release_assets ]
     # Only run this job if the push event is a tag push
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
-      - name: Download all artifacts
+      - name: Download finalized release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: artifacts
+          name: finalized-release-assets
+          path: finalized
 
-      - name: Create release and upload assets
+      - name: Create draft release and upload assets
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           body: |
             Release notes for `${{ github.ref_name }}` are available here: https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md
-          files: artifacts/**/*
+          files: finalized/*
           generate_release_notes: true
-          draft: false
+          draft: true
           prerelease: ${{ contains(github.ref, 'pre') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
-          # Note: drafts and prereleases cannot be set as latest.
-          make_latest: ${{ !contains(github.ref, 'pre') && !contains(github.ref, 'beta') && !contains(github.ref, 'rc') }}
           fail_on_unmatched_files: true
           # no need to specify GITHUB_TOKEN here, it is automatically provided by GitHub Actions
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ contains(github.ref, 'pre') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            gh release edit "$TAG_NAME" --repo "$REPOSITORY" --draft=false --prerelease
+          else
+            gh release edit "$TAG_NAME" --repo "$REPOSITORY" --draft=false --latest
+          fi

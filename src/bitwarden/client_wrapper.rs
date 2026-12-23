@@ -1,4 +1,4 @@
-use crate::file_manager::{cleanup_files, get_socket_file_path, remove_file};
+use crate::file_manager::{RuntimePaths, cleanup_files, ensure_runtime_paths, remove_file};
 use anyhow::{Context, Result, anyhow};
 use bitwarden::{
     Client, ClientSettings, DeviceType, auth::login::AccessTokenLoginRequest,
@@ -49,10 +49,14 @@ impl SecretFetcher for BitwardenClientWrapper {
 }
 
 /// Authenticates with Bitwarden, binds the SSH agent socket, and serves requests until signaled.
-pub async fn start_agent_foreground(config_file: Option<String>) -> Result<()> {
-    let socket_path = get_socket_file_path();
+pub async fn start_agent_foreground(
+    config_file: Option<String>,
+    paths: &RuntimePaths,
+) -> Result<()> {
+    ensure_runtime_paths(paths)?;
+    let socket_path = &paths.socket_path;
     // Remove existing socket if it exists
-    remove_file(&socket_path, "socket")?;
+    remove_file(socket_path, "socket")?;
     // Load configuration
     let config = Config::load(&config_file).context("Failed to load configuration")?;
 
@@ -93,9 +97,9 @@ pub async fn start_agent_foreground(config_file: Option<String>) -> Result<()> {
     // Wrap the client in our Trait implementation
     let fetcher = Arc::new(BitwardenClientWrapper(Arc::new(client)));
 
-    let listener = Listener::bind(&socket_path)?;
+    let listener = Listener::bind(socket_path)?;
     // Set socket permissions to 0600 (read/write for owner only)
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .context("Failed to set socket permissions")?;
 
     // Use ssh-agent-lib's listen function with a Session implementation
@@ -113,17 +117,17 @@ pub async fn start_agent_foreground(config_file: Option<String>) -> Result<()> {
         result = listen(listener, agent) => {
             // Agent finished (unlikely in normal operation)
             if let Err(e) = result {
-                cleanup_files()?;
+                cleanup_files(paths)?;
                 return Err(e.into());
             }
         }
         _ = sigterm.recv() => {
             info!("Received SIGTERM, gracefully shutting down...");
-            cleanup_files()?;
+            cleanup_files(paths)?;
         }
         _ = sigint.recv() => {
             info!("Received SIGINT (Ctrl+C), gracefully shutting down...");
-            cleanup_files()?;
+            cleanup_files(paths)?;
         }
     }
 

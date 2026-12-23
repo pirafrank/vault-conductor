@@ -21,6 +21,7 @@ mod man;
 mod process_manager;
 use crate::bitwarden::client_wrapper::start_agent_foreground;
 use crate::cli::{Cli, Commands};
+use crate::file_manager::resolve_runtime_paths;
 use crate::logging::setup_logging;
 use crate::man::generate_man_page;
 use crate::process_manager::{show_log_file, start_agent_background, stop_agent};
@@ -66,17 +67,26 @@ async fn main() -> Result<()> {
     // Handle subcommands
     match command {
         Commands::Start(args) => {
+            let paths = resolve_runtime_paths(cli.runtime_dir.as_deref(), cli.socket.as_deref())
+                .context("Failed to resolve runtime paths")?;
             if args.start_in_foreground {
-                start_agent_foreground(args.config_file)
+                start_agent_foreground(args.config_file, &paths)
                     .await
                     .context("Failed to start agent in foreground")?;
             } else {
-                start_agent_background(args.config_file)
-                    .context("Failed to start agent in background")?;
+                start_agent_background(
+                    args.config_file,
+                    &paths,
+                    cli.runtime_dir.as_deref(),
+                    cli.socket.as_deref(),
+                )
+                .context("Failed to start agent in background")?;
             }
         }
         Commands::Stop => {
-            stop_agent().context("Failed to stop agent")?;
+            let paths = resolve_runtime_paths(cli.runtime_dir.as_deref(), cli.socket.as_deref())
+                .context("Failed to resolve runtime paths")?;
+            stop_agent(&paths).context("Failed to stop agent")?;
         }
         Commands::Logs => {
             show_log_file().context("Failed to open log file")?;

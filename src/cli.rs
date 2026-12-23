@@ -59,6 +59,14 @@ pub struct Cli {
     #[arg(long = "generate-man", value_name = "DIR", hide = true)]
     pub generate_man: Option<PathBuf>,
 
+    /// Override the runtime directory for state, lock, and default socket
+    #[arg(long = "runtime-dir", value_name = "DIR", global = true)]
+    pub runtime_dir: Option<PathBuf>,
+
+    /// Override the Unix domain socket path for the SSH agent
+    #[arg(long = "socket", value_name = "PATH", global = true)]
+    pub socket: Option<PathBuf>,
+
     /// Control verbosity level (use -v, -vv, -vvv, or -vvvv for more verbose output)
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,

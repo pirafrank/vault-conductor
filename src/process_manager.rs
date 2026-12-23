@@ -2,7 +2,7 @@ use crate::{config::Config, file_manager::*};
 use anyhow::{Context, Result, anyhow};
 use log::{debug, info};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -24,8 +24,8 @@ fn is_process_running(pid: i32) -> bool {
 }
 
 /// Stop the agent process
-pub fn stop_agent() -> Result<()> {
-    match read_pid()? {
+pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
+    match read_pid(paths)? {
         Some(pid) => {
             if is_process_running(pid) {
                 info!("Stopping agent with PID: {}", pid);
@@ -52,20 +52,20 @@ pub fn stop_agent() -> Result<()> {
                                 .context("Failed to force kill agent process")?;
                         }
 
-                        cleanup_files()?;
+                        cleanup_files(paths)?;
                         info!("Agent stopped successfully");
                         Ok(())
                     }
                     _ => {
                         // Process might already be dead
-                        cleanup_files()?;
+                        cleanup_files(paths)?;
                         info!("Agent process not found, cleaned up PID and socket files");
                         Ok(())
                     }
                 }
             } else {
                 debug!("Agent process with PID {} is not running", pid);
-                cleanup_files()?;
+                cleanup_files(paths)?;
                 info!("Agent was not running, cleaned up stale PID and socket files");
                 Ok(())
             }
@@ -78,9 +78,16 @@ pub fn stop_agent() -> Result<()> {
 }
 
 /// Start the agent in a background process
-pub fn start_agent_background(config_file: Option<String>) -> Result<()> {
+pub fn start_agent_background(
+    config_file: Option<String>,
+    paths: &RuntimePaths,
+    runtime_dir_override: Option<&Path>,
+    socket_override: Option<&Path>,
+) -> Result<()> {
+    ensure_runtime_paths(paths)?;
+
     // Check if agent is already running
-    if let Some(pid) = read_pid()? {
+    if let Some(pid) = read_pid(paths)? {
         if is_process_running(pid) {
             return Err(anyhow!(
                 "Agent is already running with PID: {}. Use 'stop' first.",
@@ -88,7 +95,7 @@ pub fn start_agent_background(config_file: Option<String>) -> Result<()> {
             ));
         } else {
             debug!("Cleaning up stale PID file");
-            cleanup_files()?;
+            cleanup_files(paths)?;
         }
     }
 
@@ -104,6 +111,12 @@ pub fn start_agent_background(config_file: Option<String>) -> Result<()> {
 
     // Start the agent process in the background
     let mut cmd = Command::new(&exe_path);
+    if let Some(dir) = runtime_dir_override {
+        cmd.arg("--runtime-dir").arg(dir);
+    }
+    if let Some(sock) = socket_override {
+        cmd.arg("--socket").arg(sock);
+    }
     cmd.arg("start").arg("--fg");
 
     // If config file is provided, add it to the command
@@ -119,7 +132,7 @@ pub fn start_agent_background(config_file: Option<String>) -> Result<()> {
     let child: Child = cmd.spawn().context("Failed to spawn agent process")?;
 
     let pid = child.id() as i32;
-    write_pid(pid)?;
+    write_pid(paths, pid)?;
 
     info!("Agent started with PID: {}", pid);
     Ok(())

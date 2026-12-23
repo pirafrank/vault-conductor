@@ -714,6 +714,19 @@ pub fn show_log_file() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn short_test_dir() -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .subsec_nanos()
+            & 0xfffff;
+        // Keep test paths short under /tmp so Unix domain sockets stay well below SUN_LEN on macOS.
+        PathBuf::from(format!("/tmp/vc-p-{}-{tag:x}-{seq}", std::process::id()))
+    }
 
     #[test]
     fn test_parse_linux_proc_stat_handles_spaces_and_parens_in_comm() {
@@ -742,11 +755,7 @@ mod tests {
 
     #[test]
     fn test_wait_for_child_ready_fails_on_early_exit_and_ignores_stale_state() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("vc-pm-ready-{}-{nanos}", std::process::id()));
+        let base = short_test_dir();
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&base)
@@ -778,11 +787,7 @@ mod tests {
     }
 
     fn spawn_fake_agent(response: Option<&'static [u8]>, delay: Duration) -> (PathBuf, PathBuf) {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("vc-probe-{}-{nanos}", std::process::id()));
+        let base = short_test_dir();
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&base)
@@ -868,11 +873,7 @@ mod tests {
 
     #[test]
     fn test_status_reports_stopped_stale_and_running() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("vc-status-{}-{nanos}", std::process::id()));
+        let base = short_test_dir();
         let paths = resolve_runtime_paths(Some(&base), None).unwrap();
 
         // Stopped when runtime dir does not exist.
@@ -949,12 +950,7 @@ mod tests {
 
     #[test]
     fn test_wait_for_child_ready_succeeds_and_times_out() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("vc-pm-ready-ok-{}-{nanos}", std::process::id()));
+        let base = short_test_dir();
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&base)
@@ -995,11 +991,7 @@ mod tests {
 
     #[test]
     fn test_stop_agent_lifecycle_and_safety_guards() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("vc-pm-stop-{}-{nanos}", std::process::id()));
+        let base = short_test_dir();
         let paths = resolve_runtime_paths(Some(&base), None).unwrap();
 
         // Idempotent when runtime dir does not exist.
@@ -1087,12 +1079,7 @@ mod tests {
 
     #[test]
     fn test_resolve_effective_socket_path_prefers_state() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("vc-sock-path-{}-{nanos}", std::process::id()));
+        let base = short_test_dir();
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&base)

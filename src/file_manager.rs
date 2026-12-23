@@ -746,12 +746,16 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_test_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
+    fn unique_test_dir(_name: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tag = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("vc-fm-test-{name}-{}-{nanos}", std::process::id()))
+            .subsec_nanos()
+            & 0xfffff;
+        // Keep test paths short under /tmp so Unix domain sockets stay well below SUN_LEN on macOS.
+        PathBuf::from(format!("/tmp/vc-f-{}-{tag:x}-{seq}", std::process::id()))
     }
 
     #[test]

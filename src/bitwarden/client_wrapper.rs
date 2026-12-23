@@ -234,14 +234,19 @@ mod tests {
     use std::fs::{self, DirBuilder};
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_test_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
+    fn unique_test_dir(_name: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tag = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("vc-cw-test-{name}-{}-{nanos}", std::process::id()))
+            .subsec_nanos()
+            & 0xfffff;
+        // Keep test paths short under /tmp so Unix domain sockets stay well below SUN_LEN on macOS.
+        PathBuf::from(format!("/tmp/vc-c-{}-{tag:x}-{seq}", std::process::id()))
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_branch || github.event.inputs.tag }}
 
       - name: Setup Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
             # specify stable to match crates.io requirements
             # and avoid installing all the toolchains in rust-toolchain.toml

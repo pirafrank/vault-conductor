@@ -41,6 +41,7 @@ class ReleaseAssetsTests(unittest.TestCase):
             )
         )
         (self.source / (self.base + ".spdx.json")).write_text("{}")
+        (self.source / "app.1").write_text(".TH app 1\n")
 
     def assemble(self):
         """Run finalization with the standard fixture inputs."""

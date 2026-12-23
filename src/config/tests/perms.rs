@@ -1,7 +1,7 @@
 #[cfg(all(test, unix))]
 mod tests {
     use crate::config::tests::common::{create_config, test_path};
-    use crate::config::{inspect_config_permissions, Config};
+    use crate::config::{Config, inspect_config_permissions};
 
     use std::fs;
 

@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, bail};
 use log::debug;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder};
-use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Socket filename placed inside the session directory by default.
 pub const SOCKET_FILENAME: &str = "agent.sock";
@@ -219,6 +223,351 @@ pub fn ensure_runtime_paths(paths: &RuntimePaths) -> Result<()> {
     Ok(())
 }
 
+/// Maximum allowed size of `state.json` to reject corrupted or hostile files.
+#[allow(dead_code)]
+pub const MAX_STATE_FILE_BYTES: u64 = 64 * 1024;
+
+/// Monotonic counter to keep temporary state filenames unique within a process.
+#[allow(dead_code)]
+static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Serialized runtime state published solely by the active foreground agent process.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentState {
+    /// Process ID of the running agent (`> 0`).
+    pub pid: i32,
+    /// OS process start-time token used to guard against PID reuse.
+    pub process_start_time: u64,
+    /// Executable identity (`dev:ino` or canonical path) used alongside start time.
+    pub executable_id: String,
+    /// Effective Unix domain socket path bound by the agent.
+    pub socket_path: PathBuf,
+    /// Session runtime directory holding `state.json` and `agent.lock`.
+    pub runtime_dir: PathBuf,
+    /// Unix epoch timestamp (seconds) when the agent published this state.
+    pub started_at: u64,
+    /// Crate version of the agent binary.
+    pub version: String,
+}
+
+/// Returns the current Unix timestamp in whole seconds.
+#[allow(dead_code)]
+pub fn current_unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Validates parsed `AgentState` fields before trusting them for discovery or signaling.
+#[allow(dead_code)]
+pub fn validate_agent_state(state: &AgentState) -> Result<()> {
+    if state.pid <= 0 {
+        bail!("Invalid PID in state file: {} (must be > 0)", state.pid);
+    }
+    if state.process_start_time == 0 {
+        bail!("Invalid process_start_time in state file (must be > 0)");
+    }
+    if state.executable_id.trim().is_empty() {
+        bail!("Invalid executable_id in state file (must not be empty)");
+    }
+    if state.socket_path.as_os_str().is_empty() {
+        bail!("Invalid socket_path in state file (must not be empty)");
+    }
+    if state.runtime_dir.as_os_str().is_empty() {
+        bail!("Invalid runtime_dir in state file (must not be empty)");
+    }
+    Ok(())
+}
+
+/// Reads and validates `state.json`, returning `Ok(None)` when absent.
+#[allow(dead_code)]
+pub fn read_state(paths: &RuntimePaths) -> Result<Option<AgentState>> {
+    let state_path = &paths.state_path;
+    let metadata = match fs::symlink_metadata(state_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("Failed to inspect state file at {}", state_path.display())
+            });
+        }
+    };
+
+    if !metadata.file_type().is_file() {
+        bail!(
+            "State file path is not a regular file (or is a symlink): {}",
+            state_path.display()
+        );
+    }
+    let uid = current_uid();
+    if metadata.uid() != uid {
+        bail!(
+            "State file {} is owned by UID {}, expected UID {}",
+            state_path.display(),
+            metadata.uid(),
+            uid
+        );
+    }
+    if metadata.len() > MAX_STATE_FILE_BYTES {
+        bail!(
+            "State file {} exceeds maximum allowed size ({} bytes > {} bytes)",
+            state_path.display(),
+            metadata.len(),
+            MAX_STATE_FILE_BYTES
+        );
+    }
+
+    let content = fs::read_to_string(state_path)
+        .with_context(|| format!("Failed to read state file at {}", state_path.display()))?;
+    let state: AgentState = serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse state file at {}", state_path.display()))?;
+    validate_agent_state(&state)?;
+
+    Ok(Some(state))
+}
+
+/// Atomically writes `state.json` via a uniquely named `0600` temp file, `sync_all`, and `rename`.
+#[allow(dead_code)]
+pub fn write_state_atomic(paths: &RuntimePaths, state: &AgentState) -> Result<()> {
+    validate_agent_state(state)?;
+    ensure_runtime_dir(&paths.runtime_dir)?;
+
+    let serialized =
+        serde_json::to_vec_pretty(state).context("Failed to serialize agent state to JSON")?;
+
+    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path = paths.runtime_dir.join(format!(
+        ".{STATE_FILENAME}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+
+    let write_result = (|| -> Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+            .with_context(|| {
+                format!(
+                    "Failed to create temporary state file at {}",
+                    tmp_path.display()
+                )
+            })?;
+
+        tmp_file
+            .write_all(&serialized)
+            .with_context(|| format!("Failed to write state data to {}", tmp_path.display()))?;
+        tmp_file
+            .sync_all()
+            .with_context(|| format!("Failed to sync state file {}", tmp_path.display()))?;
+        drop(tmp_file);
+
+        fs::rename(&tmp_path, &paths.state_path).with_context(|| {
+            format!(
+                "Failed to atomically replace state file {}",
+                paths.state_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    write_result?;
+    debug!(
+        "State file atomically written: {} (PID {})",
+        paths.state_path.display(),
+        state.pid
+    );
+    Ok(())
+}
+
+/// Removes `state.json` if it exists.
+#[allow(dead_code)]
+pub fn remove_state_file(paths: &RuntimePaths) -> Result<()> {
+    remove_file(&paths.state_path, "state")
+}
+
+/// Advisory lifetime lock backed by `flock(2)` on `<runtime_dir>/agent.lock`.
+///
+/// The lock file is intentionally never unlinked so concurrent processes always contend on the
+/// same inode. The kernel automatically releases the lock if the holding process exits or crashes.
+#[allow(dead_code)]
+pub struct AgentLock(File);
+
+#[allow(dead_code)]
+impl AgentLock {
+    /// Attempts a non-blocking exclusive lock on `agent.lock`.
+    /// Returns `Ok(None)` when another process already holds the lock.
+    pub fn try_acquire(paths: &RuntimePaths) -> Result<Option<Self>> {
+        ensure_runtime_dir(&paths.runtime_dir)?;
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&paths.lock_path)
+            .with_context(|| {
+                format!("Failed to open lock file at {}", paths.lock_path.display())
+            })?;
+
+        let metadata = file.metadata().with_context(|| {
+            format!(
+                "Failed to inspect lock file metadata at {}",
+                paths.lock_path.display()
+            )
+        })?;
+        if !metadata.file_type().is_file() {
+            bail!(
+                "Lock file path is not a regular file: {}",
+                paths.lock_path.display()
+            );
+        }
+        let uid = current_uid();
+        if metadata.uid() != uid {
+            bail!(
+                "Lock file {} is owned by UID {}, expected UID {}",
+                paths.lock_path.display(),
+                metadata.uid(),
+                uid
+            );
+        }
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "Failed to tighten lock file permissions on {} from {:04o} to 0600",
+                        paths.lock_path.display(),
+                        mode
+                    )
+                })?;
+        }
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Ok(Some(Self(file)))
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
+                _ => Err(err).with_context(|| {
+                    format!(
+                        "Failed to acquire flock on lock file {}",
+                        paths.lock_path.display()
+                    )
+                }),
+            }
+        }
+    }
+
+    /// Clears `FD_CLOEXEC` so a spawned child inherits the open file description holding the lock.
+    pub fn prepare_for_exec(&self) -> Result<RawFd> {
+        let fd = self.0.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Failed to read lock file descriptor flags");
+        }
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Failed to clear FD_CLOEXEC on lock file descriptor");
+        }
+        Ok(fd)
+    }
+
+    /// Restores `FD_CLOEXEC` on the lock file descriptor.
+    pub fn restore_cloexec(&self) -> Result<()> {
+        let fd = self.0.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Failed to read lock file descriptor flags");
+        }
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Failed to set FD_CLOEXEC on lock file descriptor");
+        }
+        Ok(())
+    }
+
+    /// Adopts a lock file descriptor inherited from a spawning parent process after verifying
+    /// that its `(dev, ino)` matches `paths.lock_path` and that it is owned by the current UID.
+    pub fn try_acquire_from_inherited_fd(paths: &RuntimePaths, fd: RawFd) -> Result<Option<Self>> {
+        if fd < 0 {
+            bail!("Invalid inherited lock file descriptor: {fd}");
+        }
+        ensure_runtime_dir(&paths.runtime_dir)?;
+
+        // SAFETY: the caller passes the fd handed off via VC_LOCK_FD; wrapping it ensures it is
+        // closed on error or drop.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let fd_meta = file
+            .metadata()
+            .context("Failed to inspect inherited lock file descriptor")?;
+        if !fd_meta.file_type().is_file() {
+            bail!("Inherited lock fd does not refer to a regular file");
+        }
+        let uid = current_uid();
+        if fd_meta.uid() != uid {
+            bail!(
+                "Inherited lock fd is owned by UID {}, expected UID {}",
+                fd_meta.uid(),
+                uid
+            );
+        }
+
+        let path_meta = fs::symlink_metadata(&paths.lock_path).with_context(|| {
+            format!(
+                "Failed to inspect lock file path {}",
+                paths.lock_path.display()
+            )
+        })?;
+        if !path_meta.file_type().is_file()
+            || path_meta.dev() != fd_meta.dev()
+            || path_meta.ino() != fd_meta.ino()
+        {
+            bail!(
+                "Inherited lock fd does not match lock file {}",
+                paths.lock_path.display()
+            );
+        }
+
+        let lock = Self(file);
+        lock.restore_cloexec()?;
+
+        // Confirm the exclusive flock is held on this open file description.
+        let rc = unsafe { libc::flock(lock.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Ok(Some(lock))
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
+                _ => Err(err).context("Failed to verify flock on inherited lock fd"),
+            }
+        }
+    }
+
+    /// Probes whether another process currently holds `agent.lock` without unlinking it.
+    pub fn is_locked(paths: &RuntimePaths) -> Result<bool> {
+        Ok(Self::try_acquire(paths)?.is_none())
+    }
+}
+
 /// Read the PID from the PID file, rejecting non-positive or malformed values.
 pub fn read_pid(paths: &RuntimePaths) -> Result<Option<i32>> {
     let pid_path = &paths.pid_path;
@@ -404,5 +753,133 @@ mod tests {
             sock_only.runtime_dir.join(LOCK_FILENAME)
         );
         let _ = fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn test_state_atomic_write_read_and_validation() {
+        let base = unique_test_dir("state");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        let state = AgentState {
+            pid: std::process::id() as i32,
+            process_start_time: 123456,
+            executable_id: "1:2".to_string(),
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: current_unix_timestamp(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+
+        write_state_atomic(&paths, &state).expect("write state should succeed");
+        let mode = fs::symlink_metadata(&paths.state_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(read_state(&paths).unwrap(), Some(state.clone()));
+
+        // No leftover temp files should remain after atomic rename.
+        let entries: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![STATE_FILENAME.to_string()]);
+
+        // Reject invalid PIDs (0 and negative) and garbage.
+        for bad_pid in [0, -1, -42] {
+            let mut bad = state.clone();
+            bad.pid = bad_pid;
+            assert!(validate_agent_state(&bad).is_err());
+            fs::write(&paths.state_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(read_state(&paths).is_err());
+        }
+
+        fs::write(&paths.state_path, "not valid json").unwrap();
+        assert!(read_state(&paths).is_err());
+
+        // Reject oversized state files.
+        let oversized = vec![b' '; (MAX_STATE_FILE_BYTES + 1) as usize];
+        fs::write(&paths.state_path, oversized).unwrap();
+        assert!(read_state(&paths).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_state_file_rejects_symlink() {
+        let base = unique_test_dir("state-symlink");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        let target = base.join("real.json");
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, &paths.state_path).unwrap();
+
+        assert!(read_state(&paths).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Serializes lock tests that spawn child processes so concurrent `fork()` cannot briefly
+    /// hold another test's `O_CLOEXEC` lock fd before `exec()`.
+    static LOCK_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_agent_lock_prevents_concurrent_acquisition_and_releases_on_drop() {
+        let _guard = LOCK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_test_dir("lock");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        let first = AgentLock::try_acquire(&paths)
+            .expect("first lock should not error")
+            .expect("first lock should succeed");
+        let mode = fs::symlink_metadata(&paths.lock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+
+        let second = AgentLock::try_acquire(&paths).expect("second lock check should not error");
+        assert!(second.is_none());
+        assert!(AgentLock::is_locked(&paths).unwrap());
+
+        drop(first);
+        // Lock file remains on disk (never unlinked), but lock is now acquirable.
+        assert!(paths.lock_path.exists());
+        assert!(!AgentLock::is_locked(&paths).unwrap());
+        assert!(AgentLock::try_acquire(&paths).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_agent_lock_released_on_child_sigkill() {
+        let _guard = LOCK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_test_dir("lock-kill");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        let lock = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        let fd = lock.prepare_for_exec().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("failed to spawn sleep");
+        // Drop parent's handle; child holds the inherited open file description.
+        drop(lock);
+        assert!(fd >= 0);
+        assert!(AgentLock::is_locked(&paths).unwrap());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // Kernel releases flock immediately on SIGKILL.
+        assert!(!AgentLock::is_locked(&paths).unwrap());
+        assert!(AgentLock::try_acquire(&paths).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

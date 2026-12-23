@@ -1,14 +1,20 @@
 use crate::{config::Config, file_manager::*};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, info};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use crate::logging::get_log_file_path;
+
+/// Maximum time the parent waits for a spawned child to publish ready `state.json`.
+const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Poll interval used while waiting for child readiness.
+const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// OS-level identity of a specific process instance, used to guard against PID reuse.
 #[allow(dead_code)]
@@ -23,7 +29,6 @@ pub struct ProcessIdentity {
 /// Parses Linux `/proc/<pid>/stat` field 22 (`starttime`) safely even if `comm` contains
 /// spaces or parentheses.
 #[cfg(any(target_os = "linux", test))]
-#[allow(dead_code)]
 fn parse_linux_proc_stat_start_time(stat_content: &str) -> Result<u64> {
     let close_paren = stat_content
         .rfind(')')
@@ -45,7 +50,6 @@ fn parse_linux_proc_stat_start_time(stat_content: &str) -> Result<u64> {
 /// Returns `Ok(None)` when the process does not exist; returns `Err` when identity cannot be
 /// established (so callers can fail closed and refuse to signal).
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 pub fn read_process_identity(pid: i32) -> Result<Option<ProcessIdentity>> {
     if pid <= 0 {
         return Err(anyhow!("Invalid PID {pid}: must be > 0"));
@@ -77,7 +81,6 @@ pub fn read_process_identity(pid: i32) -> Result<Option<ProcessIdentity>> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 pub fn read_process_identity(pid: i32) -> Result<Option<ProcessIdentity>> {
     if pid <= 0 {
         return Err(anyhow!("Invalid PID {pid}: must be > 0"));
@@ -142,7 +145,6 @@ pub fn read_process_identity(pid: i32) -> Result<Option<ProcessIdentity>> {
 }
 
 /// Returns the process-instance identity of the current process.
-#[allow(dead_code)]
 pub fn current_process_identity() -> Result<ProcessIdentity> {
     let pid = std::process::id() as i32;
     read_process_identity(pid)?
@@ -150,7 +152,6 @@ pub fn current_process_identity() -> Result<ProcessIdentity> {
 }
 
 /// Verifies that `pid` currently matches the expected `start_time` and `executable_id`.
-#[allow(dead_code)]
 pub fn matches_process_identity(
     pid: i32,
     expected_start_time: u64,
@@ -178,10 +179,60 @@ fn is_process_running(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// Waits for a spawned foreground child to publish a fresh `state.json` matching its PID and
+/// process-instance identity, failing promptly if the child exits early or times out.
+fn wait_for_child_ready(
+    child: &mut Child,
+    paths: &RuntimePaths,
+    timeout: Duration,
+) -> Result<AgentState> {
+    let expected_pid = child.id() as i32;
+    let deadline = Instant::now() + timeout;
+    let log_path = get_log_file_path();
+
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("Failed to poll spawned agent child status")?
+        {
+            bail!(
+                "Agent exited before becoming ready (status: {status}). Check logs at {}",
+                log_path.display()
+            );
+        }
+
+        if let Ok(Some(state)) = read_state(paths)
+            && state.pid == expected_pid
+            && state.socket_path == paths.socket_path
+            && matches_process_identity(state.pid, state.process_start_time, &state.executable_id)
+                .unwrap_or(false)
+            && let Ok(meta) = std::fs::symlink_metadata(&paths.socket_path)
+            && meta.file_type().is_socket()
+            && meta.uid() == current_uid()
+        {
+            return Ok(state);
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "Timed out after {}s waiting for agent (PID {expected_pid}) to bind {}. Check logs at {}",
+                timeout.as_secs(),
+                paths.socket_path.display(),
+                log_path.display()
+            );
+        }
+
+        std::thread::sleep(READINESS_POLL_INTERVAL);
+    }
+}
+
 /// Stop the agent process
 pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
-    match read_pid(paths)? {
-        Some(pid) => {
+    match read_state(paths)? {
+        Some(state) => {
+            let pid = state.pid;
             if is_process_running(pid) {
                 info!("Stopping agent with PID: {}", pid);
 
@@ -207,32 +258,39 @@ pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
                                 .context("Failed to force kill agent process")?;
                         }
 
-                        cleanup_files(paths)?;
+                        remove_state_if_owned(paths, &state)?;
+                        remove_dead_socket_safe(&paths.socket_path)?;
                         info!("Agent stopped successfully");
                         Ok(())
                     }
                     _ => {
                         // Process might already be dead
-                        cleanup_files(paths)?;
-                        info!("Agent process not found, cleaned up PID and socket files");
+                        remove_state_if_owned(paths, &state)?;
+                        remove_dead_socket_safe(&paths.socket_path)?;
+                        info!("Agent process not found, cleaned up state and socket files");
                         Ok(())
                     }
                 }
             } else {
                 debug!("Agent process with PID {} is not running", pid);
-                cleanup_files(paths)?;
-                info!("Agent was not running, cleaned up stale PID and socket files");
+                remove_state_if_owned(paths, &state)?;
+                remove_dead_socket_safe(&paths.socket_path)?;
+                info!("Agent was not running, cleaned up stale state and socket files");
                 Ok(())
             }
         }
         None => {
-            info!("Agent is not running (no PID file found)");
+            info!("Agent is not running (no state file found)");
             Ok(())
         }
     }
 }
 
-/// Start the agent in a background process
+/// Start the agent in a background process using a single-writer readiness protocol.
+///
+/// The parent acquires `agent.lock`, verifies no live socket exists, hands off the open lock file
+/// description to the spawned `start --fg` child via `VC_LOCK_FD`, and waits for the child to
+/// publish fresh matching `state.json` after authenticating and binding the socket.
 pub fn start_agent_background(
     config_file: Option<String>,
     paths: &RuntimePaths,
@@ -241,30 +299,29 @@ pub fn start_agent_background(
 ) -> Result<()> {
     ensure_runtime_paths(paths)?;
 
-    // Check if agent is already running
-    if let Some(pid) = read_pid(paths)? {
-        if is_process_running(pid) {
-            return Err(anyhow!(
-                "Agent is already running with PID: {}. Use 'stop' first.",
-                pid
-            ));
-        } else {
-            debug!("Cleaning up stale PID file");
-            cleanup_files(paths)?;
-        }
+    let lock = AgentLock::try_acquire(paths)?.ok_or_else(|| {
+        anyhow!(
+            "Agent is already running or starting (lock held on {}). Use 'stop' first.",
+            paths.lock_path.display()
+        )
+    })?;
+
+    if is_socket_live(&paths.socket_path)? {
+        return Err(anyhow!(
+            "Agent socket {} already has a live listener. Use 'stop' first.",
+            paths.socket_path.display()
+        ));
     }
 
-    // Try to load configuration and ignore the result.
-    // If it fails, we'll get logs to sysout.
+    // Fail fast on invalid configuration before spawning the background child.
     let _ = Config::load(&config_file)
         .context("Failed to load configuration from file or environment variables")?;
 
     info!("Starting agent in background...");
 
-    // Get the current executable path
     let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
+    let lock_fd = lock.prepare_for_exec()?;
 
-    // Start the agent process in the background
     let mut cmd = Command::new(&exe_path);
     if let Some(dir) = runtime_dir_override {
         cmd.arg("--runtime-dir").arg(dir);
@@ -274,22 +331,33 @@ pub fn start_agent_background(
     }
     cmd.arg("start").arg("--fg");
 
-    // If config file is provided, add it to the command
     if let Some(config_file) = config_file {
         cmd.arg("--config").arg(config_file);
     }
 
     cmd.env("VC_DAEMON_CHILD", "1")
+        .env(LOCK_FD_ENV, lock_fd.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let child: Child = cmd.spawn().context("Failed to spawn agent process")?;
+    let mut child: Child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = lock.restore_cloexec();
+            return Err(err).context("Failed to spawn agent process");
+        }
+    };
 
-    let pid = child.id() as i32;
-    write_pid(paths, pid)?;
+    // Parent drops its handle; the child holds the inherited open file description for its lifetime.
+    drop(lock);
 
-    info!("Agent started with PID: {}", pid);
+    let state = wait_for_child_ready(&mut child, paths, READINESS_TIMEOUT)?;
+    info!(
+        "Agent started with PID {} on {}",
+        state.pid,
+        state.socket_path.display()
+    );
     Ok(())
 }
 
@@ -307,6 +375,7 @@ pub fn show_log_file() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
 
     #[test]
     fn test_parse_linux_proc_stat_handles_spaces_and_parens_in_comm() {
@@ -331,5 +400,42 @@ mod tests {
         assert!(matches_process_identity(pid, id.start_time, &id.executable_id).unwrap());
         assert!(!matches_process_identity(pid, id.start_time + 1, &id.executable_id).unwrap());
         assert!(!matches_process_identity(pid, id.start_time, "0:0").unwrap());
+    }
+
+    #[test]
+    fn test_wait_for_child_ready_fails_on_early_exit_and_ignores_stale_state() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("vc-pm-ready-{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        // Write stale state with a different PID so it cannot cause a false-ready result.
+        let stale = AgentState {
+            pid: 999_999,
+            process_start_time: 1,
+            executable_id: "0:0".to_string(),
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: 1,
+            version: "0.0.0".to_string(),
+        };
+        write_state_atomic(&paths, &stale).unwrap();
+
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 1")
+            .spawn()
+            .expect("spawn sh");
+        let err = wait_for_child_ready(&mut child, &paths, Duration::from_secs(2))
+            .expect_err("early child exit must fail readiness check");
+        assert!(err.to_string().contains("exited before becoming ready"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

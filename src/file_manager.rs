@@ -5,23 +5,21 @@ use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Socket filename placed inside the session directory by default.
 pub const SOCKET_FILENAME: &str = "agent.sock";
-/// Legacy bare PID filename (transitional until state.json replaces it).
-pub const PID_FILENAME: &str = "agent.pid";
 /// State filename placed inside the session directory.
-#[allow(dead_code)]
 pub const STATE_FILENAME: &str = "state.json";
 /// Advisory lock filename placed inside the session directory.
-#[allow(dead_code)]
 pub const LOCK_FILENAME: &str = "agent.lock";
 /// Subdirectory name under `$XDG_RUNTIME_DIR`.
 pub const RUNTIME_SUBDIR: &str = "vault-conductor";
+/// Internal environment variable carrying an inherited `agent.lock` fd from parent to child.
+pub const LOCK_FD_ENV: &str = "VC_LOCK_FD";
 
 /// Resolved runtime paths for a single agent instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,13 +29,9 @@ pub struct RuntimePaths {
     /// Effective Unix domain socket path for the SSH agent.
     pub socket_path: PathBuf,
     /// Path to `state.json` inside `runtime_dir`.
-    #[allow(dead_code)]
     pub state_path: PathBuf,
     /// Path to `agent.lock` inside `runtime_dir`.
-    #[allow(dead_code)]
     pub lock_path: PathBuf,
-    /// Transitional PID file path inside `runtime_dir`.
-    pub pid_path: PathBuf,
 }
 
 /// Returns the effective Unix user ID of the current process.
@@ -149,7 +143,6 @@ pub fn resolve_runtime_paths(
     Ok(RuntimePaths {
         state_path: runtime_dir.join(STATE_FILENAME),
         lock_path: runtime_dir.join(LOCK_FILENAME),
-        pid_path: runtime_dir.join(PID_FILENAME),
         runtime_dir,
         socket_path,
     })
@@ -224,15 +217,12 @@ pub fn ensure_runtime_paths(paths: &RuntimePaths) -> Result<()> {
 }
 
 /// Maximum allowed size of `state.json` to reject corrupted or hostile files.
-#[allow(dead_code)]
 pub const MAX_STATE_FILE_BYTES: u64 = 64 * 1024;
 
 /// Monotonic counter to keep temporary state filenames unique within a process.
-#[allow(dead_code)]
 static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Serialized runtime state published solely by the active foreground agent process.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentState {
     /// Process ID of the running agent (`> 0`).
@@ -252,7 +242,6 @@ pub struct AgentState {
 }
 
 /// Returns the current Unix timestamp in whole seconds.
-#[allow(dead_code)]
 pub fn current_unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -261,7 +250,6 @@ pub fn current_unix_timestamp() -> u64 {
 }
 
 /// Validates parsed `AgentState` fields before trusting them for discovery or signaling.
-#[allow(dead_code)]
 pub fn validate_agent_state(state: &AgentState) -> Result<()> {
     if state.pid <= 0 {
         bail!("Invalid PID in state file: {} (must be > 0)", state.pid);
@@ -282,7 +270,6 @@ pub fn validate_agent_state(state: &AgentState) -> Result<()> {
 }
 
 /// Reads and validates `state.json`, returning `Ok(None)` when absent.
-#[allow(dead_code)]
 pub fn read_state(paths: &RuntimePaths) -> Result<Option<AgentState>> {
     let state_path = &paths.state_path;
     let metadata = match fs::symlink_metadata(state_path) {
@@ -329,7 +316,6 @@ pub fn read_state(paths: &RuntimePaths) -> Result<Option<AgentState>> {
 }
 
 /// Atomically writes `state.json` via a uniquely named `0600` temp file, `sync_all`, and `rename`.
-#[allow(dead_code)]
 pub fn write_state_atomic(paths: &RuntimePaths, state: &AgentState) -> Result<()> {
     validate_agent_state(state)?;
     ensure_runtime_dir(&paths.runtime_dir)?;
@@ -392,19 +378,30 @@ pub fn write_state_atomic(paths: &RuntimePaths, state: &AgentState) -> Result<()
 }
 
 /// Removes `state.json` if it exists.
-#[allow(dead_code)]
 pub fn remove_state_file(paths: &RuntimePaths) -> Result<()> {
     remove_file(&paths.state_path, "state")
+}
+
+/// Removes `state.json` only if it matches `owned` (PID, start time, and executable ID).
+pub fn remove_state_if_owned(paths: &RuntimePaths, owned: &AgentState) -> Result<()> {
+    match read_state(paths)? {
+        Some(existing)
+            if existing.pid == owned.pid
+                && existing.process_start_time == owned.process_start_time
+                && existing.executable_id == owned.executable_id =>
+        {
+            remove_state_file(paths)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Advisory lifetime lock backed by `flock(2)` on `<runtime_dir>/agent.lock`.
 ///
 /// The lock file is intentionally never unlinked so concurrent processes always contend on the
 /// same inode. The kernel automatically releases the lock if the holding process exits or crashes.
-#[allow(dead_code)]
 pub struct AgentLock(File);
 
-#[allow(dead_code)]
 impl AgentLock {
     /// Attempts a non-blocking exclusive lock on `agent.lock`.
     /// Returns `Ok(None)` when another process already holds the lock.
@@ -563,45 +560,98 @@ impl AgentLock {
     }
 
     /// Probes whether another process currently holds `agent.lock` without unlinking it.
+    #[allow(dead_code)]
     pub fn is_locked(paths: &RuntimePaths) -> Result<bool> {
         Ok(Self::try_acquire(paths)?.is_none())
     }
 }
 
-/// Read the PID from the PID file, rejecting non-positive or malformed values.
-pub fn read_pid(paths: &RuntimePaths) -> Result<Option<i32>> {
-    let pid_path = &paths.pid_path;
-    if !pid_path.exists() {
-        return Ok(None);
+/// Checks whether `socket_path` is a Unix socket owned by the current effective UID with a live
+/// listener. Fails closed if the path is not a socket, is a symlink, is foreign-owned, or returns
+/// an unexpected connect error.
+pub fn is_socket_live(socket_path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to inspect socket path metadata at {}",
+                    socket_path.display()
+                )
+            });
+        }
+    };
+
+    if !metadata.file_type().is_socket() {
+        bail!(
+            "Socket path is not a Unix domain socket (or is a symlink): {}",
+            socket_path.display()
+        );
+    }
+    let uid = current_uid();
+    if metadata.uid() != uid {
+        bail!(
+            "Socket {} is owned by UID {}, expected UID {}",
+            socket_path.display(),
+            metadata.uid(),
+            uid
+        );
     }
 
-    let pid_str = fs::read_to_string(pid_path)
-        .with_context(|| format!("Failed to read PID file at {}", pid_path.display()))?;
-
-    let pid: i32 = pid_str.trim().parse().context("Invalid PID in PID file")?;
-    if pid <= 0 {
-        bail!("Invalid PID in PID file: {pid} (must be > 0)");
+    match std::os::unix::net::UnixStream::connect(socket_path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::ConnectionRefused => Ok(false),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Failed to probe existing socket at {}",
+                socket_path.display()
+            )
+        }),
     }
-
-    Ok(Some(pid))
 }
 
-/// Write the PID to the PID file with mode `0600`.
-pub fn write_pid(paths: &RuntimePaths, pid: i32) -> Result<()> {
-    let pid_path = &paths.pid_path;
-    fs::write(pid_path, pid.to_string())
-        .with_context(|| format!("Failed to write PID file at {}", pid_path.display()))?;
-    fs::set_permissions(pid_path, fs::Permissions::from_mode(0o600))
-        .context("Failed to set PID file permissions")?;
-    debug!("PID file written: {} with PID: {}", pid_path.display(), pid);
-    Ok(())
-}
-
-/// Remove both the PID and socket files if they exist.
-pub fn cleanup_files(paths: &RuntimePaths) -> Result<()> {
-    remove_file(&paths.pid_path, "PID")?;
-    remove_file(&paths.socket_path, "socket")?;
-    Ok(())
+/// Safely removes a dead Unix socket owned by the current effective UID.
+///
+/// Refuses to unlink symlinks, non-sockets, foreign-owned paths, or sockets with a live listener.
+pub fn remove_dead_socket_safe(socket_path: &Path) -> Result<()> {
+    if is_socket_live(socket_path)? {
+        bail!(
+            "Agent socket {} already has a live listener; refusing to unlink",
+            socket_path.display()
+        );
+    }
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                bail!(
+                    "Socket path is not a Unix domain socket (or is a symlink): {}",
+                    socket_path.display()
+                );
+            }
+            let uid = current_uid();
+            if meta.uid() != uid {
+                bail!(
+                    "Socket {} is owned by UID {}, expected UID {}",
+                    socket_path.display(),
+                    meta.uid(),
+                    uid
+                );
+            }
+            fs::remove_file(socket_path).with_context(|| {
+                format!("Failed to remove dead socket at {}", socket_path.display())
+            })?;
+            debug!("Dead socket removed: {}", socket_path.display());
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Failed to inspect socket path before removal: {}",
+                socket_path.display()
+            )
+        }),
+    }
 }
 
 /// Remove file if it exists.
@@ -879,6 +929,39 @@ mod tests {
         // Kernel releases flock immediately on SIGKILL.
         assert!(!AgentLock::is_locked(&paths).unwrap());
         assert!(AgentLock::try_acquire(&paths).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_remove_dead_socket_safe_refuses_live_symlink_and_regular_file() {
+        let base = unique_test_dir("sock-safe");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+
+        // Live socket without state.json must NOT be unlinked.
+        let live_path = base.join("live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&live_path).unwrap();
+        assert!(is_socket_live(&live_path).unwrap());
+        assert!(remove_dead_socket_safe(&live_path).is_err());
+        assert!(live_path.exists());
+        drop(_listener);
+
+        // Dead socket (ECONNREFUSED) is safely removed.
+        assert!(!is_socket_live(&live_path).unwrap());
+        remove_dead_socket_safe(&live_path).expect("dead socket should be removed");
+        assert!(!live_path.exists());
+
+        // Regular file is rejected.
+        let regular = base.join("regular.sock");
+        fs::write(&regular, "not a socket").unwrap();
+        assert!(remove_dead_socket_safe(&regular).is_err());
+        assert!(regular.exists());
+
+        // Symlink is rejected.
+        let link = base.join("link.sock");
+        symlink(&regular, &link).unwrap();
+        assert!(remove_dead_socket_safe(&link).is_err());
+        assert!(fs::symlink_metadata(&link).is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }

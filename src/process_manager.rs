@@ -1,6 +1,6 @@
 use crate::{config::Config, file_manager::*};
 use anyhow::{Context, Result, anyhow, bail};
-use log::{debug, info};
+use log::{debug, info, warn};
 use serde::Serialize;
 use ssh_agent_lib::blocking::Client as AgentClient;
 #[cfg(unix)]
@@ -333,6 +333,9 @@ fn wait_for_child_ready(
 /// Stop the agent process idempotently, verifying process-instance identity immediately before
 /// both `SIGTERM` and `SIGKILL`. Never unlinks `agent.lock`.
 pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
+    if let Some(legacy) = detect_legacy_agent() {
+        warn!("{}", legacy.message);
+    }
     if std::fs::symlink_metadata(&paths.runtime_dir).is_err() {
         info!("Agent is not running (runtime directory does not exist)");
         return Ok(());
@@ -545,6 +548,9 @@ pub fn query_agent_status(paths: &RuntimePaths) -> Result<AgentStatusReport> {
 
 /// Prints agent status in human-readable form or as JSON.
 pub fn show_status(paths: &RuntimePaths, json: bool) -> Result<()> {
+    if let Some(legacy) = detect_legacy_agent() {
+        eprintln!("Warning: {}", legacy.message);
+    }
     let report = query_agent_status(paths)?;
     if json {
         println!(
@@ -612,6 +618,12 @@ pub fn start_agent_background(
     socket_override: Option<&Path>,
 ) -> Result<()> {
     ensure_runtime_paths(paths)?;
+    if let Some(legacy) = detect_legacy_agent() {
+        if legacy.socket_live {
+            bail!("{}", legacy.message);
+        }
+        warn!("{}", legacy.message);
+    }
 
     let lock = AgentLock::try_acquire(paths)?.ok_or_else(|| {
         anyhow!(

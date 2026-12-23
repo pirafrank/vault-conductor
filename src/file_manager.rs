@@ -653,6 +653,82 @@ pub fn remove_dead_socket_safe(socket_path: &Path) -> Result<()> {
     }
 }
 
+/// Transitional paths used by pre-upgrade versions (`/tmp/vc-$USER-ssh-agent.{pid,sock}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyAgentPaths {
+    /// Legacy PID file path.
+    pub pid_path: PathBuf,
+    /// Legacy Unix domain socket path.
+    pub socket_path: PathBuf,
+}
+
+/// Result of a read-only check for pre-upgrade legacy runtime files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyDetection {
+    /// Actionable message describing what was found and how to migrate.
+    pub message: String,
+    /// Whether the legacy socket accepted a connection (indicating a live pre-upgrade agent).
+    pub socket_live: bool,
+}
+
+/// Builds legacy `/tmp/vc-<user>-ssh-agent.{pid,sock}` paths when `user` is non-empty and safe.
+pub fn legacy_agent_paths_for_user(user: &str) -> Option<LegacyAgentPaths> {
+    if user.is_empty() || user.contains('/') || user.contains('\0') {
+        return None;
+    }
+    Some(LegacyAgentPaths {
+        pid_path: PathBuf::from(format!("/tmp/vc-{user}-ssh-agent.pid")),
+        socket_path: PathBuf::from(format!("/tmp/vc-{user}-ssh-agent.sock")),
+    })
+}
+
+/// Performs a read-only check for pre-upgrade agent files owned by the current effective UID.
+/// Never signals processes or unlinks legacy files.
+pub fn detect_legacy_agent_in(legacy: &LegacyAgentPaths) -> Option<LegacyDetection> {
+    let uid = current_uid();
+    let pid_present = fs::symlink_metadata(&legacy.pid_path)
+        .map(|meta| meta.file_type().is_file() && meta.uid() == uid)
+        .unwrap_or(false);
+    let sock_present = fs::symlink_metadata(&legacy.socket_path)
+        .map(|meta| meta.file_type().is_socket() && meta.uid() == uid)
+        .unwrap_or(false);
+
+    if !pid_present && !sock_present {
+        return None;
+    }
+
+    let socket_live = if sock_present {
+        is_socket_live(&legacy.socket_path).unwrap_or(false)
+    } else {
+        false
+    };
+
+    let message = if socket_live {
+        format!(
+            "Detected a live legacy agent socket at {}. Stop the pre-upgrade agent before starting this version.",
+            legacy.socket_path.display()
+        )
+    } else {
+        format!(
+            "Detected leftover legacy agent file(s) ({}, {}). Remove them after confirming the pre-upgrade agent is stopped.",
+            legacy.pid_path.display(),
+            legacy.socket_path.display()
+        )
+    };
+
+    Some(LegacyDetection {
+        message,
+        socket_live,
+    })
+}
+
+/// Checks for pre-upgrade `/tmp/vc-$USER-ssh-agent.{pid,sock}` files owned by the current UID.
+pub fn detect_legacy_agent() -> Option<LegacyDetection> {
+    let user = std::env::var("USER").ok()?;
+    let legacy = legacy_agent_paths_for_user(&user)?;
+    detect_legacy_agent_in(&legacy)
+}
+
 /// Remove file if it exists.
 pub fn remove_file(path: &Path, what: &str) -> Result<()> {
     if fs::symlink_metadata(path).is_ok() {
@@ -961,6 +1037,41 @@ mod tests {
         symlink(&regular, &link).unwrap();
         assert!(remove_dead_socket_safe(&link).is_err());
         assert!(fs::symlink_metadata(&link).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_legacy_agent_paths_and_detection_are_read_only() {
+        assert!(legacy_agent_paths_for_user("").is_none());
+        assert!(legacy_agent_paths_for_user("alice/bob").is_none());
+        let valid = legacy_agent_paths_for_user("alice").unwrap();
+        assert_eq!(valid.pid_path, PathBuf::from("/tmp/vc-alice-ssh-agent.pid"));
+        assert_eq!(
+            valid.socket_path,
+            PathBuf::from("/tmp/vc-alice-ssh-agent.sock")
+        );
+
+        let base = unique_test_dir("legacy");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let legacy = LegacyAgentPaths {
+            pid_path: base.join("legacy.pid"),
+            socket_path: base.join("legacy.sock"),
+        };
+
+        assert!(detect_legacy_agent_in(&legacy).is_none());
+
+        // Leftover PID file warns without claiming live socket.
+        fs::write(&legacy.pid_path, "12345").unwrap();
+        let stale = detect_legacy_agent_in(&legacy).expect("should detect stale legacy PID file");
+        assert!(!stale.socket_live);
+        assert!(legacy.pid_path.exists());
+
+        // Live legacy socket is flagged without unlinking it.
+        let _listener = std::os::unix::net::UnixListener::bind(&legacy.socket_path).unwrap();
+        let live = detect_legacy_agent_in(&legacy).expect("should detect live legacy socket");
+        assert!(live.socket_live);
+        assert!(legacy.socket_path.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

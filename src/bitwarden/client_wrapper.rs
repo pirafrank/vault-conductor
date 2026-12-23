@@ -1,9 +1,9 @@
 use crate::bitwarden::agent::{BitwardenAgent, SecretData, SecretFetcher};
 use crate::config::Config;
 use crate::file_manager::{
-    AgentLock, AgentState, LOCK_FD_ENV, RuntimePaths, current_unix_timestamp, ensure_runtime_paths,
-    is_socket_live, remove_dead_socket_safe, remove_file, remove_state_if_owned,
-    write_state_atomic,
+    AgentLock, AgentState, LOCK_FD_ENV, RuntimePaths, current_unix_timestamp, detect_legacy_agent,
+    ensure_runtime_paths, is_socket_live, remove_dead_socket_safe, remove_file,
+    remove_state_if_owned, write_state_atomic,
 };
 use crate::process_manager::current_process_identity;
 use anyhow::{Context, Result, anyhow, bail};
@@ -137,6 +137,12 @@ pub async fn start_agent_foreground(
     paths: &RuntimePaths,
 ) -> Result<()> {
     ensure_runtime_paths(paths)?;
+    if let Some(legacy) = detect_legacy_agent() {
+        if legacy.socket_live {
+            bail!("{}", legacy.message);
+        }
+        warn!("{}", legacy.message);
+    }
     let _lock = acquire_agent_lock(paths)?;
 
     // Fail fast before contacting Bitwarden if a live listener already occupies the socket path.

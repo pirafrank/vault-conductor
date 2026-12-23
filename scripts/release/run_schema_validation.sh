@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -e
 
-cd "$(dirname "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+cd -- "$SCRIPT_DIR" >/dev/null
+
+VENV_PY="${SCRIPT_DIR}/.venv/bin/python"
+if [[ -x "$VENV_PY" ]]; then
+  PYTHON="$VENV_PY"
+else
+  PYTHON="python3"
+fi
 
 echo "Running JSON Schema validation..."
 
-python -c '
+"$PYTHON" -c '
 import json
 import jsonschema
 

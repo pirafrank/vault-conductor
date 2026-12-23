@@ -166,205 +166,159 @@ class BuildEnvironmentTests(unittest.TestCase):
 
 
 class FinalizeAssetsTests(unittest.TestCase):
-    def test_finalize_assets_flattens_verifies_and_writes_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            a_dir = in_dir / "archive-1"
-            b_dir = in_dir / "meta-1"
-            a_dir.mkdir(parents=True)
-            b_dir.mkdir(parents=True)
+    def _create_target_assets(
+        self,
+        root: Path,
+        *,
+        name: str = "vault-conductor",
+        version: str = "0.3.1",
+        target: str = "x86_64-unknown-linux-musl",
+        archive_bytes: bytes = b"archive-content",
+        include_sbom: bool = True,
+        record_sha256: str | None = None,
+        record_size: int | None = None,
+    ) -> dict[str, bytes]:
+        ext = ".zip" if "windows" in target else ".tar.gz"
+        base = f"{name}-{version}-{target}"
+        arch_name = f"{base}{ext}"
+        sbom_name = f"{base}.spdx.json"
+        env_name = f"{base}.build-environment.json"
 
-            arch_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.tar.gz"
-            arch_bytes = b"archive-content"
-            (a_dir / arch_name).write_bytes(arch_bytes)
-            (a_dir / f"{arch_name}.sha256").write_text(
-                f"{sha256_bytes(arch_bytes)}  {arch_name}\n",
-                encoding="utf-8",
-            )
-            sbom_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.spdx.json"
+        a_dir = root / f"archive-{target}"
+        b_dir = root / f"meta-{target}"
+        a_dir.mkdir(parents=True, exist_ok=True)
+        b_dir.mkdir(parents=True, exist_ok=True)
+
+        (a_dir / arch_name).write_bytes(archive_bytes)
+        files = {arch_name: archive_bytes}
+
+        if include_sbom:
             sbom_bytes = b'{"spdxVersion":"SPDX-2.3"}\n'
             (b_dir / sbom_name).write_bytes(sbom_bytes)
-            env_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.build-environment.json"
-            env_bytes = b'{"schema_version":"1.0"}\n'
-            (b_dir / env_name).write_bytes(env_bytes)
+            files[sbom_name] = sbom_bytes
 
-            manifest = finalize_assets.finalize_assets(
-                input_dir=in_dir,
-                output_dir=out_dir,
-                app_name="vault-conductor",
-                app_version="0.3.1",
+        record = {
+            "schema_version": "1.0",
+            "artifacts": {
+                "binary": {
+                    "name": name,
+                    "path": f"target/{target}/release/{name}",
+                    "size_bytes": len(archive_bytes),
+                    "sha256": sha256_bytes(archive_bytes),
+                },
+                "archive": {
+                    "name": arch_name,
+                    "path": arch_name,
+                    "sha256": (
+                        record_sha256 if record_sha256 is not None else sha256_bytes(archive_bytes)
+                    ),
+                    "size_bytes": record_size if record_size is not None else len(archive_bytes),
+                },
+                "sbom": None,
+            },
+        }
+        env_bytes = json.dumps(record).encode("utf-8")
+        (b_dir / env_name).write_bytes(env_bytes)
+        files[env_name] = env_bytes
+        return files
+
+    def test_finalize_assembles_and_writes_sorted_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_dir = tmp_path / "in"
+            out_dir = tmp_path / "out"
+            matrix = {
+                "include": [
+                    {"target": "x86_64-unknown-linux-musl"},
+                    {"target": "x86_64-pc-windows-msvc"},
+                ]
+            }
+            expected_files = {}
+            expected_files.update(
+                self._create_target_assets(
+                    in_dir,
+                    target="x86_64-unknown-linux-musl",
+                    archive_bytes=b"linux-archive",
+                )
             )
-            self.assertEqual(manifest.name, "vault-conductor-0.3.1-checksums.txt")
+            expected_files.update(
+                self._create_target_assets(
+                    in_dir,
+                    target="x86_64-pc-windows-msvc",
+                    archive_bytes=b"windows-archive",
+                )
+            )
+
+            finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+
+            manifest = out_dir / "vault-conductor-0.3.1-checksums.txt"
             lines = manifest.read_text(encoding="utf-8").strip().splitlines()
             expected = [
-                f"{sha256_bytes(env_bytes)}  {env_name}",
-                f"{sha256_bytes(sbom_bytes)}  {sbom_name}",
-                f"{sha256_bytes(arch_bytes)}  {arch_name}",
+                f"{sha256_bytes(expected_files[filename])}  {filename}"
+                for filename in sorted(expected_files)
             ]
             self.assertEqual(lines, expected)
-            self.assertTrue((out_dir / f"{arch_name}.sha256").is_file())
 
-    def test_finalize_assets_rejects_bad_sidecar_checksum(self) -> None:
+    def test_finalize_rejects_missing_sbom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             in_dir = tmp_path / "in"
             out_dir = tmp_path / "out"
-            in_dir.mkdir()
-            arch_name = "vault-conductor-0.3.1-aarch64-apple-darwin.tar.gz"
-            (in_dir / arch_name).write_bytes(b"real-content")
-            (in_dir / f"{arch_name}.sha256").write_text(
-                f"{'0' * 64}  {arch_name}\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                finalize_assets.finalize_assets(
-                    input_dir=in_dir,
-                    output_dir=out_dir,
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                )
+            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
+            self._create_target_assets(in_dir, include_sbom=False)
 
-    def test_finalize_assets_rejects_conflicting_duplicate(self) -> None:
+            with self.assertRaisesRegex(ValueError, "missing="):
+                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+
+    def test_finalize_rejects_unexpected_extra_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             in_dir = tmp_path / "in"
-            (in_dir / "a").mkdir(parents=True)
-            (in_dir / "b").mkdir(parents=True)
-            arch_name = "vault-conductor-0.3.1-x86_64-apple-darwin.tar.gz"
-            (in_dir / "a" / arch_name).write_bytes(b"one")
-            (in_dir / "b" / arch_name).write_bytes(b"two")
-            with self.assertRaises(ValueError):
-                finalize_assets.finalize_assets(
-                    input_dir=in_dir,
-                    output_dir=tmp_path / "out",
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                )
+            out_dir = tmp_path / "out"
+            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
+            self._create_target_assets(in_dir)
+            (in_dir / "extra.sha256").write_text("unexpected\n", encoding="utf-8")
 
-    def test_finalize_assets_rejects_missing_archives(self) -> None:
+            with self.assertRaisesRegex(ValueError, "unexpected="):
+                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+
+    def test_finalize_rejects_duplicate_basename(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             in_dir = tmp_path / "in"
-            in_dir.mkdir()
-            (in_dir / "notes.txt").write_text("no archives here\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                finalize_assets.finalize_assets(
-                    input_dir=in_dir,
-                    output_dir=tmp_path / "out",
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                )
-
-    def test_finalize_assets_rejects_same_input_and_output_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            in_dir.mkdir()
+            out_dir = tmp_path / "out"
+            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
+            self._create_target_assets(in_dir)
+            dup_dir = in_dir / "duplicate"
+            dup_dir.mkdir()
             arch_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.tar.gz"
-            arch_path = in_dir / arch_name
-            arch_path.write_bytes(b"archive-content")
+            (dup_dir / arch_name).write_bytes(b"archive-content")
 
-            with self.assertRaises(ValueError):
-                finalize_assets.finalize_assets(
-                    input_dir=in_dir,
-                    output_dir=in_dir / ".",
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                )
-            self.assertTrue(arch_path.is_file())
+            with self.assertRaisesRegex(ValueError, "unique"):
+                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
 
-    def test_finalize_assets_rejects_output_dir_containing_input_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            out_dir = tmp_path / "workspace"
-            in_dir = out_dir / "nested" / "in"
-            in_dir.mkdir(parents=True)
-            arch_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.tar.gz"
-            arch_path = in_dir / arch_name
-            arch_path.write_bytes(b"archive-content")
-
-            with self.assertRaises(ValueError):
-                finalize_assets.finalize_assets(
-                    input_dir=in_dir,
-                    output_dir=out_dir,
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                )
-            self.assertTrue(arch_path.is_file())
-
-    def test_finalize_assets_rejects_manifest_matching_collected_asset(self) -> None:
+    def test_finalize_rejects_existing_destination_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             in_dir = tmp_path / "in"
             out_dir = tmp_path / "out"
-            in_dir.mkdir()
-            arch_bytes = b"archive-content"
-            (in_dir / "app.zip").write_bytes(arch_bytes)
-            (in_dir / "metadata.json").write_text('{"ok": true}\n', encoding="utf-8")
+            out_dir.mkdir()
+            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
+            self._create_target_assets(in_dir)
 
-            with self.assertRaisesRegex(ValueError, "app.zip"):
-                finalize_assets.finalize_assets(
-                    input_dir=in_dir,
-                    output_dir=out_dir,
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                    checksum_filename="app.zip",
-                    verify=False,
-                )
-            self.assertEqual((in_dir / "app.zip").read_bytes(), arch_bytes)
-            self.assertEqual((out_dir / "app.zip").read_bytes(), arch_bytes)
+            with self.assertRaises(FileExistsError):
+                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
 
-    def test_finalize_assets_rejects_relative_manifest_matching_collected_asset(self) -> None:
+    def test_finalize_rejects_modified_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             in_dir = tmp_path / "in"
             out_dir = tmp_path / "out"
-            in_dir.mkdir()
-            arch_bytes = b"archive-content"
-            (in_dir / "app.zip").write_bytes(arch_bytes)
-            (in_dir / "metadata.json").write_text('{"ok": true}\n', encoding="utf-8")
+            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
+            self._create_target_assets(in_dir, record_sha256="0" * 64)
 
-            with self.assertRaisesRegex(ValueError, "app.zip"):
-                finalize_assets.finalize_assets(
-                    input_dir=in_dir,
-                    output_dir=out_dir,
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                    checksum_filename="./app.zip",
-                    verify=False,
-                )
-            self.assertEqual((in_dir / "app.zip").read_bytes(), arch_bytes)
-            self.assertEqual((out_dir / "app.zip").read_bytes(), arch_bytes)
-
-    def test_finalize_assets_allows_distinct_manifest_filename(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            in_dir.mkdir()
-            arch_bytes = b"archive-content"
-            meta_bytes = b'{"ok": true}\n'
-            (in_dir / "app.zip").write_bytes(arch_bytes)
-            (in_dir / "metadata.json").write_bytes(meta_bytes)
-
-            manifest = finalize_assets.finalize_assets(
-                input_dir=in_dir,
-                output_dir=out_dir,
-                app_name="vault-conductor",
-                app_version="0.3.1",
-                checksum_filename="custom-checksums.txt",
-                verify=False,
-            )
-            self.assertEqual(manifest.name, "custom-checksums.txt")
-            self.assertEqual((out_dir / "app.zip").read_bytes(), arch_bytes)
-            lines = manifest.read_text(encoding="utf-8").strip().splitlines()
-            expected = [
-                f"{sha256_bytes(arch_bytes)}  app.zip",
-                f"{sha256_bytes(meta_bytes)}  metadata.json",
-            ]
-            self.assertEqual(lines, expected)
+            with self.assertRaisesRegex(ValueError, "Build record does not match archive"):
+                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
 
 
 if __name__ == "__main__":

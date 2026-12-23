@@ -297,17 +297,4 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
-
-    #[test]
-    fn test_acquire_agent_lock_blocks_second_foreground_start() {
-        let base = unique_test_dir("fg-lock");
-        DirBuilder::new().mode(0o700).create(&base).unwrap();
-        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
-
-        let _first = AgentLock::try_acquire(&paths).unwrap().unwrap();
-        let err = AgentLock::try_acquire(&paths).unwrap();
-        assert!(err.is_none());
-
-        let _ = fs::remove_dir_all(&base);
-    }
 }

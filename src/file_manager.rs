@@ -865,8 +865,6 @@ mod tests {
         assert_eq!(both.state_path, custom_dir.join(STATE_FILENAME));
         assert_eq!(both.lock_path, custom_dir.join(LOCK_FILENAME));
 
-        let xdg = unique_test_dir("sock-only-xdg");
-        DirBuilder::new().mode(0o700).create(&xdg).unwrap();
         let sock_only = resolve_runtime_paths(None, Some(&custom_sock)).unwrap();
         assert_eq!(sock_only.socket_path, custom_sock);
         assert_eq!(
@@ -877,7 +875,6 @@ mod tests {
             sock_only.lock_path,
             sock_only.runtime_dir.join(LOCK_FILENAME)
         );
-        let _ = fs::remove_dir_all(&xdg);
     }
 
     #[test]
@@ -912,7 +909,7 @@ mod tests {
             .collect();
         assert_eq!(entries, vec![STATE_FILENAME.to_string()]);
 
-        // Reject invalid PIDs (0 and negative) and garbage.
+        // Reject invalid PIDs (0 and negative), missing identity fields, and garbage.
         for bad_pid in [0, -1, -42] {
             let mut bad = state.clone();
             bad.pid = bad_pid;
@@ -920,6 +917,22 @@ mod tests {
             fs::write(&paths.state_path, serde_json::to_vec(&bad).unwrap()).unwrap();
             assert!(read_state(&paths).is_err());
         }
+
+        let mut zero_start = state.clone();
+        zero_start.process_start_time = 0;
+        assert!(validate_agent_state(&zero_start).is_err());
+
+        let mut empty_exe = state.clone();
+        empty_exe.executable_id = "  ".to_string();
+        assert!(validate_agent_state(&empty_exe).is_err());
+
+        let mut empty_sock = state.clone();
+        empty_sock.socket_path = PathBuf::new();
+        assert!(validate_agent_state(&empty_sock).is_err());
+
+        let mut empty_dir = state.clone();
+        empty_dir.runtime_dir = PathBuf::new();
+        assert!(validate_agent_state(&empty_dir).is_err());
 
         fs::write(&paths.state_path, "not valid json").unwrap();
         assert!(read_state(&paths).is_err());
@@ -973,9 +986,114 @@ mod tests {
 
         drop(first);
         // Lock file remains on disk (never unlinked), but lock is now acquirable.
+        // Brief poll guards against another test thread briefly holding the O_CLOEXEC fd across
+        // a concurrent fork()/exec().
         assert!(paths.lock_path.exists());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while AgentLock::is_locked(&paths).unwrap() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!AgentLock::is_locked(&paths).unwrap());
         assert!(AgentLock::try_acquire(&paths).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_remove_state_if_owned_keeps_mismatched_state() {
+        let base = unique_test_dir("state-owned");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        let owner = AgentState {
+            pid: 1001,
+            process_start_time: 10,
+            executable_id: "1:1".to_string(),
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: 100,
+            version: "0.3.1".to_string(),
+        };
+        let other = AgentState {
+            pid: 1001,
+            process_start_time: 99,
+            ..owner.clone()
+        };
+
+        write_state_atomic(&paths, &owner).unwrap();
+        remove_state_if_owned(&paths, &other).unwrap();
+        assert_eq!(read_state(&paths).unwrap(), Some(owner.clone()));
+
+        remove_state_if_owned(&paths, &owner).unwrap();
+        assert_eq!(read_state(&paths).unwrap(), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_agent_lock_repairs_loose_permissions() {
+        let base = unique_test_dir("lock-perms");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        fs::write(&paths.lock_path, "").unwrap();
+        fs::set_permissions(&paths.lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _lock = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        let mode = fs::symlink_metadata(&paths.lock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_agent_lock_try_acquire_from_inherited_fd_validates_inode() {
+        let _guard = LOCK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_test_dir("lock-inherit");
+        DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        // Negative fd must fail closed.
+        assert!(AgentLock::try_acquire_from_inherited_fd(&paths, -1).is_err());
+
+        // Create lock file so inode comparison runs.
+        let initial = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        drop(initial);
+
+        // Unrelated file fd with mismatched (dev, ino) must be rejected.
+        let other_path = base.join("other.file");
+        let other_file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&other_path)
+            .unwrap();
+        let other_fd = other_file.as_raw_fd();
+        std::mem::forget(other_file); // ownership transfers to try_acquire_from_inherited_fd
+        assert!(AgentLock::try_acquire_from_inherited_fd(&paths, other_fd).is_err());
+
+        // Valid duplicated fd matching agent.lock succeeds and restores FD_CLOEXEC.
+        let lock = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        let fd = lock.prepare_for_exec().unwrap();
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD, 0) };
+        assert!(dup_fd >= 0);
+        drop(lock);
+
+        let adopted = AgentLock::try_acquire_from_inherited_fd(&paths, dup_fd)
+            .expect("valid inherited fd should succeed")
+            .expect("lock should remain held");
+        let flags = unsafe { libc::fcntl(adopted.0.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        assert!(AgentLock::is_locked(&paths).unwrap());
+
+        drop(adopted);
+        assert!(!AgentLock::is_locked(&paths).unwrap());
 
         let _ = fs::remove_dir_all(&base);
     }

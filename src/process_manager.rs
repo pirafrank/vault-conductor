@@ -818,6 +818,14 @@ mod tests {
         assert_eq!(probe_ssh_agent(&s4), ProbeResult::Failure);
         let _ = std::fs::remove_dir_all(&b4);
 
+        // Hanging listener times out cleanly.
+        let (b5, s5) = spawn_fake_agent(
+            Some(&[0x00, 0x00, 0x00, 0x05, 12, 0x00, 0x00, 0x00, 0x00]),
+            PROBE_TIMEOUT + Duration::from_millis(400),
+        );
+        assert_eq!(probe_ssh_agent(&s5), ProbeResult::Failure);
+        let _ = std::fs::remove_dir_all(&b5);
+
         // Missing socket.
         assert_eq!(
             probe_ssh_agent(Path::new("/tmp/vc-nonexistent-probe.sock")),
@@ -881,8 +889,17 @@ mod tests {
             AgentStatusKind::Stale
         );
 
-        // Running when lock is held and identity matches current process.
+        // Running when lock is held, identity matches, and fake agent responds to probe.
         let _lock = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        let sock_listener = std::os::unix::net::UnixListener::bind(&paths.socket_path).unwrap();
+        let probe_thread = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = sock_listener.accept() {
+                let mut req = [0u8; 5];
+                let _ = stream.read_exact(&mut req);
+                let _ = stream.write_all(&[0x00, 0x00, 0x00, 0x05, 12, 0x00, 0x00, 0x00, 0x00]);
+            }
+        });
         let id = current_process_identity().unwrap();
         let live = AgentState {
             pid: std::process::id() as i32,
@@ -895,9 +912,150 @@ mod tests {
         };
         write_state_atomic(&paths, &live).unwrap();
         let report = query_agent_status(&paths).unwrap();
+        probe_thread.join().unwrap();
         assert_eq!(report.status, AgentStatusKind::Running);
         assert_eq!(report.pid, Some(live.pid));
         assert!(report.lock_held);
+        assert!(report.socket_responds);
+
+        // Corrupt state.json reports Stale.
+        std::fs::write(&paths.state_path, "{not json").unwrap();
+        assert_eq!(
+            query_agent_status(&paths).unwrap().status,
+            AgentStatusKind::Stale
+        );
+
+        // Missing state.json with held lock / socket reports Stale.
+        std::fs::remove_file(&paths.state_path).unwrap();
+        assert_eq!(
+            query_agent_status(&paths).unwrap().status,
+            AgentStatusKind::Stale
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wait_for_child_ready_succeeds_and_times_out() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("vc-pm-ready-ok-{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        // Happy path: child is alive, socket exists, state matches child PID and identity.
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let child_pid = child.id() as i32;
+        let child_id = read_process_identity(child_pid).unwrap().unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&paths.socket_path).unwrap();
+        let state = AgentState {
+            pid: child_pid,
+            process_start_time: child_id.start_time,
+            executable_id: child_id.executable_id,
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: current_unix_timestamp(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        write_state_atomic(&paths, &state).unwrap();
+        let ready = wait_for_child_ready(&mut child, &paths, Duration::from_secs(2))
+            .expect("matching live state should pass readiness check");
+        assert_eq!(ready, state);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // Timeout path: hung child never publishes state and is killed on timeout.
+        std::fs::remove_file(&paths.state_path).unwrap();
+        let mut hung = Command::new("sleep").arg("30").spawn().unwrap();
+        let err = wait_for_child_ready(&mut hung, &paths, Duration::from_millis(120))
+            .expect_err("hung child should time out");
+        assert!(err.to_string().contains("Timed out"));
+        assert!(hung.try_wait().unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_stop_agent_lifecycle_and_safety_guards() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("vc-pm-stop-{}-{nanos}", std::process::id()));
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        // Idempotent when runtime dir does not exist.
+        stop_agent(&paths).expect("stop with missing runtime dir should succeed");
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        // Idempotent when empty/stopped.
+        stop_agent(&paths).expect("stop when already stopped should succeed");
+
+        // Refuses to unlink a live socket when state.json is missing.
+        let listener = std::os::unix::net::UnixListener::bind(&paths.socket_path).unwrap();
+        assert!(stop_agent(&paths).is_err());
+        assert!(paths.socket_path.exists());
+        drop(listener);
+
+        // Refuses to signal on mismatched process identity (leaves state intact).
+        let mut decoy = Command::new("sleep").arg("30").spawn().unwrap();
+        let decoy_pid = decoy.id() as i32;
+        let decoy_id = read_process_identity(decoy_pid).unwrap().unwrap();
+        let wrong_state = AgentState {
+            pid: decoy_pid,
+            process_start_time: decoy_id.start_time + 1,
+            executable_id: decoy_id.executable_id.clone(),
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: current_unix_timestamp(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        write_state_atomic(&paths, &wrong_state).unwrap();
+        assert!(stop_agent(&paths).is_err());
+        assert!(read_state(&paths).unwrap().is_some());
+        assert!(decoy.try_wait().unwrap().is_none());
+
+        // Refuses to clean up state/socket while agent.lock is held.
+        let lock = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        let dead_state = AgentState {
+            pid: 999_999,
+            process_start_time: 1,
+            executable_id: "0:0".to_string(),
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: 1,
+            version: "0.0.0".to_string(),
+        };
+        write_state_atomic(&paths, &dead_state).unwrap();
+        assert!(stop_agent(&paths).is_err());
+        assert!(read_state(&paths).unwrap().is_some());
+        drop(lock);
+
+        // Cleanly stops verified child, removes state.json and dead socket, keeps agent.lock.
+        let real_state = AgentState {
+            pid: decoy_pid,
+            process_start_time: decoy_id.start_time,
+            executable_id: decoy_id.executable_id,
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: current_unix_timestamp(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        write_state_atomic(&paths, &real_state).unwrap();
+        stop_agent(&paths).expect("stop on verified child should succeed");
+        assert!(decoy.wait().is_ok());
+        assert!(!paths.state_path.exists());
+        assert!(!paths.socket_path.exists());
+        assert!(paths.lock_path.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

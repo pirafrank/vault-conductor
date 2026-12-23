@@ -8,7 +8,7 @@ Last reviewed: 2026-12-22.
 
 Commit `6776b0b` (Dependabot) bumped `signature` 2.2.0 -> 3.0.0 in `Cargo.toml`. The build then failed:
 
-```
+```text
 error[E0599]: no method named `try_sign` found for struct `PrivateKey`   (src/bitwarden/agent.rs)
 note: there are multiple different versions of crate `signature` in the dependency graph
 ```
@@ -25,7 +25,7 @@ note: there are multiple different versions of crate `signature` in the dependen
 
 `Cargo.toml`: `signature = "2.2"`. Build, `just pre-commit` and `just pre-push` pass.
 
-Since this analysis, RSA signing in `src/bitwarden/agent.rs` no longer goes through `ssh-key`: it uses `rsa` 0.10 directly (and its re-exported `signature` 3 traits), see [RSA_SIGNING_FIX](RSA_SIGNING_FIX.md). The direct `signature = "2.2"` dependency is still needed for non-RSA keys, which sign through `ssh_key::PrivateKey::try_sign`.
+Since this analysis, RSA signing in `src/bitwarden/agent.rs` no longer goes through `ssh-key`: it uses `rsa` 0.10 directly (and its re-exported `signature` 3 traits), see `rsa_private_key()` / `sign_rsa()` in [`src/bitwarden/agent.rs`](../src/bitwarden/agent.rs) and [SECURITY](../SECURITY.md). The direct `signature = "2.2"` dependency is still needed for non-RSA keys, which sign through `ssh_key::PrivateKey::try_sign`.
 
 ## Security implications of staying on 2.2
 
@@ -47,12 +47,12 @@ Although `vault-conductor` is a binary crate (no public library API leaking pre-
 ## Options considered
 
 | Option | Verdict |
-|---|---|
+| --- | --- |
 | Stay on 2.2 and wait for upstream | **Chosen** |
 | `ssh-key` 0.7.0 + git version of `ssh-agent-lib` | Rejected: git dependencies block publishing to crates.io, and no `ssh-agent-lib` revision built on `ssh-key` 0.7 was found |
 | Replace `ssh-agent-lib` with `russh` (`russh::keys::agent::server`) | Possible: russh 0.61.x uses upstream `ssh-key` 0.7 and the new RustCrypto stack, no git dep. But it is a heavy dependency, has a different API, and requires rewriting the agent layer; behaviour parity is hard to guarantee |
 | `ssh-agent` (sekey) crate | Rejected: unmaintained since 2022 |
-| Sign without the trait (e.g. via `ed25519-dalek` / `rsa` directly) | Rejected for Ed25519 and other key types (re-implements signing, risks behaviour change). Done for RSA only, because `ssh-key` 0.6.7 cannot sign RSA at all, see [RSA_SIGNING_FIX](RSA_SIGNING_FIX.md) |
+| Sign without the trait (e.g. via `ed25519-dalek` / `rsa` directly) | Rejected for Ed25519 and other key types (re-implements signing, risks behaviour change). Done for RSA only, because `ssh-key` 0.6.7 builds RSA keys with wrong primes and cannot sign RSA at all (see [`src/bitwarden/agent.rs`](../src/bitwarden/agent.rs)) |
 
 ## Blocker
 

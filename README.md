@@ -128,7 +128,7 @@ vault-conductor start --fg -vv
 
 ## Install as a service
 
-You can install it as a Systemd service in userspace. Read more [here](docs/SERVICE.md).
+You can install it as a Systemd service in userspace. See the [systemd service guide](docs/SERVICE.md).
 
 ## Documentation
 

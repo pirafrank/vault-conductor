@@ -109,6 +109,7 @@ use crate::process_manager::{restart_agent, start_agent_background, stop_agent};
 ```
 
 **Rules:**
+
 - Group imports: std, external crates, local modules
 - Use absolute paths for local imports (`crate::module::submodule`)
 - Use curly braces for multiple imports from same module
@@ -152,6 +153,7 @@ mod logging;
 ```
 
 **Disallowed names** (from clippy.toml):
+
 - `foo`, `baz`, `pippo`, `pluto`
 
 ### Error Handling
@@ -277,7 +279,7 @@ mod tests {
 
 ## Project Structure
 
-```
+```text
 src/
 ├── main.rs              # Main application entry point
 ├── lib.rs              # Library code (if exists)
@@ -298,7 +300,7 @@ tests/                 # Integration tests (if exists)
 
 Follow [Conventional Commits](https://www.conventionalcommits.org/):
 
-```
+```text
 feat: add new feature
 fix: fix bug in module
 refactor: improve code structure

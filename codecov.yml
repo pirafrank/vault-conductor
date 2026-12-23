@@ -6,8 +6,8 @@ coverage:
         threshold: 1%
     patch:
       default:
-        target: auto
-        threshold: 1%
+        target: 90%
+        threshold: 0%
 ignore:
   - "tests/*"
   - "build.rs"

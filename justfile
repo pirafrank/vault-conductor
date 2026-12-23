@@ -23,6 +23,10 @@ install-cargo-plugins:
   cargo install cargo-llvm-cov
   cargo binstall git-cliff
 
+# Check compilation without producing binaries
+check:
+  cargo check --all-targets
+
 # Build the project
 build:
   cargo build
@@ -51,6 +55,10 @@ fmt-check:
 lint:
   cargo clippy -- --no-deps -D warnings
 
+# Run the linter on all targets (exclude dependencies)
+lint-all:
+  cargo clippy --all-targets --no-deps -- -D warnings
+
 # Auto-fix compiler suggestions
 cargo-fix:
   cargo fix --allow-dirty
@@ -59,14 +67,18 @@ cargo-fix:
 fix:
   cargo clippy --no-deps --fix --allow-dirty -- -D warnings
 
+# Auto-fix clippy warnings on all targets
+fix-all:
+  cargo clippy --all-targets --no-deps --fix --allow-dirty -- -D warnings
+
 # Run the formatter and linter on all source files
-better: fmt lint
+better: fmt lint-all
 
 # Run pre-commit checks on staged files
-pre-commit: fmt-check lint
+pre-commit: fmt-check lint-all
 
 # Run pre-push checks
-pre-push: build test
+pre-push: check test
 
 # Run pre-push checks with tags
 pre-push-tag:
@@ -98,6 +110,17 @@ release:
 # Run cargo artifacts
 clean:
   cargo clean
+
+# Remove downloaded/generated artifacts
+clean-dl:
+  rm -rf _temp _sbom artifacts finalized man lcov.info
+
+# Clean cargo artifacts and downloaded/generated files
+clean-all: clean clean-dl
+
+# Generate man page
+man:
+  cargo run --locked -- --generate-man man
 
 # Generate documentation
 docs:
@@ -144,9 +167,8 @@ licenses:
   cargo deny check licenses
 
 # Run CI checks
-ci: clean fmt-check lint build test
+ci: clean fmt-check lint-all build test
 
-# Run compliance checks
 # Run compliance checks (audit and license validation)
 compliance: audit licenses
 
@@ -154,14 +176,25 @@ compliance: audit licenses
 coverage:
   cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
 
-# Assumes you have the `browse` command in PATH
-# see https://github.com/pirafrank/dotfiles/blob/main/bin/browse
+# Show code coverage diff against main branch
+coverage-diff:
+  cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+  git diff --name-only origin/main...HEAD
+
+# Run code coverage and open HTML report
+codecov:
+  cargo llvm-cov --all-features --workspace --open
+
 # Browse issues on GitHub
 issues:
-  browse "https://github.com/pirafrank/vault-conductor/issues"
+  #!/usr/bin/env bash
+  set -euo pipefail
+  url="https://github.com/pirafrank/vault-conductor/issues"
+  if command -v xdg-open >/dev/null 2>&1; then xdg-open "$url"; else open "$url"; fi
 
-# Assumes you have the `browse` command in PATH
-# see https://github.com/pirafrank/dotfiles/blob/main/bin/browse
 # Browse coverage report on Codecov
 browse-coverage:
-  browse "https://app.codecov.io/github/pirafrank/vault-conductor"
+  #!/usr/bin/env bash
+  set -euo pipefail
+  url="https://app.codecov.io/github/pirafrank/vault-conductor"
+  if command -v xdg-open >/dev/null 2>&1; then xdg-open "$url"; else open "$url"; fi

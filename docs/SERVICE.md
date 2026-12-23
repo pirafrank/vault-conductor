@@ -21,10 +21,10 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/PATH/TO/vault-conductor start --fg
+ExecStart=/PATH/TO/vault-conductor --runtime-dir %t/vault-conductor start --fg
 Restart=on-failure
 RestartSec=5s
-Environment="SSH_AUTH_SOCK=/tmp/USERNAME/vc-ssh-agent.sock"
+Environment="SSH_AUTH_SOCK=%t/vault-conductor/agent.sock"
 
 [Install]
 WantedBy=default.target
@@ -36,6 +36,16 @@ Then install with:
 systemctl --user enable vault-conductor.service
 systemctl --user daemon-reload
 ```
+
+In shell profiles, you can resolve the active socket dynamically without `eval`:
+
+```sh
+export SSH_AUTH_SOCK="$(vault-conductor socket-path)"
+```
+
+For POSIX shells that prefer a direct export line, `eval "$(vault-conductor env)"` is also supported.
+
+Alternatively, pass `--socket /PATH/TO/agent.sock` (inside a private directory owned by your user with no group/other permissions) to both the service `ExecStart` and client commands.
 
 ## Manage or disable
 

@@ -11,19 +11,11 @@ on:
       - '**/*.yml'
       - '**/*.yaml'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to publish"
-        required: true
-        default: "v0.0.0"
 
 jobs:
   test:
     name: End-to-end tests
     runs-on: ubuntu-latest
-    env:
-      SSH_AUTH_SOCK: /tmp/vc-${{ github.actor }}-ssh-agent.sock
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -37,21 +29,29 @@ jobs:
         run: |
           cargo build
 
-      - name: Run e2e tests
+      - name: Start agent
         env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           BW_SECRET_IDS: ${{ secrets.BW_SECRET_IDS }}
           BW_SERVER_ENDPOINT: ${{ vars.BW_SERVER_ENDPOINT }}
         run: |
-            cargo run -- start
+          ./target/debug/vault-conductor start
 
-      - name: Check socket exists
+      - name: Check status and resolve socket path
         run: |
-          ls -l "$SSH_AUTH_SOCK"
+          ./target/debug/vault-conductor status
+          sock="$(./target/debug/vault-conductor socket-path)"
+          echo "SSH_AUTH_SOCK=$sock" >> "$GITHUB_ENV"
+          ls -la "$sock"
 
       - name: Check logs
+        if: always()
         run: |
-          cat ~/.local/state/vault-conductor/logs/vault-conductor.log
+          if [ -f ~/.local/state/vault-conductor/logs/vault-conductor.log ]; then
+            cat ~/.local/state/vault-conductor/logs/vault-conductor.log
+          else
+            echo "No log file found"
+          fi
 
       - name: Test ssh connection
         run: |
@@ -59,7 +59,7 @@ jobs:
 
       - name: Test git connection
         run: |
-          cd ${{ github.workspace }}/..
+          cd "${{ github.workspace }}/.."
           mkdir -p test-git
           cd test-git
           echo "test" > test.txt
@@ -75,3 +75,9 @@ jobs:
           git add test.txt
           git commit -S -m "Initial commit"
           git log -1 --name-status --show-signature
+
+      - name: Stop agent
+        if: always()
+        run: |
+          ./target/debug/vault-conductor stop
+          ./target/debug/vault-conductor status

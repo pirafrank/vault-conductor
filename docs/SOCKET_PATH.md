@@ -14,7 +14,7 @@ This document evaluates where `vault-conductor` should place its SSH agent Unix 
 
 In [`src/bitwarden/client_wrapper.rs`](../src/bitwarden/client_wrapper.rs), the socket is bound inside the already-verified `0700` directory and restricted with `set_permissions(..., 0o600)` as defense-in-depth. SSH agent sockets carry no protocol-level authentication; filesystem permissions are the sole security boundary.
 
-Global `--runtime-dir` and `--socket` flags allow explicit overrides across `start`, `stop`, `status`, and `env`. For legacy upgrades from `/tmp/vc-$USER-ssh-agent.{pid,sock}`, read-only detection warns on leftover files and refuses to start a second agent while a legacy socket is live.
+Global `--runtime-dir` and `--socket` flags allow explicit overrides across `start`, `stop`, `status`, `socket-path`, and `env`. For legacy upgrades from `/tmp/vc-$USER-ssh-agent.{pid,sock}`, read-only detection warns on leftover files and refuses to start a second agent while a legacy socket is live.
 
 ---
 
@@ -96,4 +96,4 @@ To support **personal interactive**, **personal headless**, and **CI workflows**
 
 Because the default path resolves dynamically between `$XDG_RUNTIME_DIR/vault-conductor/` and `/tmp/vc-<uid>/`, scripts and CI jobs are cleanest if they either:
 - pass `--runtime-dir <dir>` / `--socket <path>` explicitly, **or**
-- query the active socket path via `eval "$(vault-conductor env)"` or `vault-conductor status --json`.
+- query the active socket path via `vault-conductor socket-path` (e.g. `export SSH_AUTH_SOCK="$(vault-conductor socket-path)"`), `eval "$(vault-conductor env)"`, or `vault-conductor status --json`.

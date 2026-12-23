@@ -37,11 +37,13 @@ systemctl --user enable vault-conductor.service
 systemctl --user daemon-reload
 ```
 
-In shell profiles, you can resolve the active socket dynamically with:
+In shell profiles, you can resolve the active socket dynamically without `eval`:
 
 ```sh
-eval "$(vault-conductor env)"
+export SSH_AUTH_SOCK="$(vault-conductor socket-path)"
 ```
+
+For POSIX shells that prefer a direct export line, `eval "$(vault-conductor env)"` is also supported.
 
 Alternatively, pass `--socket /PATH/TO/agent.sock` (inside a private directory owned by your user with no group/other permissions) to both the service `ExecStart` and client commands.
 

@@ -109,7 +109,10 @@ vault-conductor start --fg
 # Start the agent in background
 vault-conductor start
 
-# Export SSH_AUTH_SOCK for the active session
+# Export SSH_AUTH_SOCK for the active session (no eval)
+export SSH_AUTH_SOCK="$(vault-conductor socket-path)"
+
+# Or print a POSIX export command directly
 eval "$(vault-conductor env)"
 
 # Check agent status (or add --json for scripting)
@@ -119,7 +122,7 @@ vault-conductor status
 vault-conductor stop
 ```
 
-Global options `--runtime-dir <DIR>` and `--socket <PATH>` are available across `start`, `stop`, `status`, and `env` to pin custom paths (for example in CI or systemd units). Custom runtime directories must be owner-only (`0700`), and custom socket parent directories must have no group/other permissions (`mode & 0o077 == 0`).
+Global options `--runtime-dir <DIR>` and `--socket <PATH>` are available across `start`, `stop`, `status`, `socket-path`, and `env` to pin custom paths (for example in CI or systemd units). Custom runtime directories must be owner-only (`0700`), and custom socket parent directories must have no group/other permissions (`mode & 0o077 == 0`).
 
 The `start` command also supports `--config` option to provide a custom configuration path. **Environment variables always take precedence over config file.**
 

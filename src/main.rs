@@ -25,7 +25,7 @@ use crate::file_manager::resolve_runtime_paths;
 use crate::logging::setup_logging;
 use crate::man::generate_man_page;
 use crate::process_manager::{
-    print_env, show_log_file, show_status, start_agent_background, stop_agent,
+    print_env, print_socket_path, show_log_file, show_status, start_agent_background, stop_agent,
 };
 
 #[tokio::main]
@@ -60,6 +60,11 @@ async fn main() -> Result<()> {
             let paths = resolve_runtime_paths(cli.runtime_dir.as_deref(), cli.socket.as_deref())
                 .context("Failed to resolve runtime paths")?;
             return show_status(&paths, args.json).context("Failed to query agent status");
+        }
+        Commands::SocketPath => {
+            let paths = resolve_runtime_paths(cli.runtime_dir.as_deref(), cli.socket.as_deref())
+                .context("Failed to resolve runtime paths")?;
+            return print_socket_path(&paths).context("Failed to resolve socket path");
         }
         Commands::Env => {
             let paths = resolve_runtime_paths(cli.runtime_dir.as_deref(), cli.socket.as_deref())
@@ -106,7 +111,7 @@ async fn main() -> Result<()> {
         Commands::Logs => {
             show_log_file().context("Failed to open log file")?;
         }
-        Commands::Status(_) | Commands::Env | Commands::Completions(_) => {
+        Commands::Status(_) | Commands::SocketPath | Commands::Env | Commands::Completions(_) => {
             unreachable!("handled before logging initialization")
         }
     }

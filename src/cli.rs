@@ -89,6 +89,8 @@ pub enum Commands {
     Stop,
     /// Show the status of the SSH Agent
     Status(StatusArgs),
+    /// Print the effective SSH agent socket path
+    SocketPath,
     /// Print shell export command for SSH_AUTH_SOCK
     Env,
     /// Show logs in the terminal

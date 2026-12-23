@@ -587,13 +587,25 @@ fn shell_quote_single(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Returns the effective socket path from `state.json` when present, or the resolved
+/// default/overridden socket path otherwise.
+pub fn resolve_effective_socket_path(paths: &RuntimePaths) -> PathBuf {
+    match read_state(paths) {
+        Ok(Some(state)) => state.socket_path,
+        _ => paths.socket_path.clone(),
+    }
+}
+
+/// Prints the effective SSH agent socket path to stdout.
+pub fn print_socket_path(paths: &RuntimePaths) -> Result<()> {
+    println!("{}", resolve_effective_socket_path(paths).display());
+    Ok(())
+}
+
 /// Formats `export SSH_AUTH_SOCK='...'` using the active state's socket path when present, or the
 /// resolved default/overridden socket path otherwise.
 pub fn format_env_export(paths: &RuntimePaths) -> Result<String> {
-    let socket_path = match read_state(paths) {
-        Ok(Some(state)) => state.socket_path,
-        _ => paths.socket_path.clone(),
-    };
+    let socket_path = resolve_effective_socket_path(paths);
     Ok(format!(
         "export SSH_AUTH_SOCK={}",
         shell_quote_single(&socket_path.to_string_lossy())
@@ -1071,5 +1083,39 @@ mod tests {
             format_env_export(&paths).unwrap(),
             "export SSH_AUTH_SOCK='/tmp/it'\\''s a dir/agent.sock'"
         );
+    }
+
+    #[test]
+    fn test_resolve_effective_socket_path_prefers_state() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("vc-sock-path-{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        // Falls back to resolved default when state.json is absent.
+        assert_eq!(resolve_effective_socket_path(&paths), paths.socket_path);
+
+        // Prefers socket_path recorded in state.json when present.
+        let custom_sock = base.join("custom.sock");
+        let state = AgentState {
+            pid: std::process::id() as i32,
+            process_start_time: 1,
+            executable_id: "1:1".to_string(),
+            socket_path: custom_sock.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: 1,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        write_state_atomic(&paths, &state).unwrap();
+        assert_eq!(resolve_effective_socket_path(&paths), custom_sock);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -65,5 +65,7 @@ ssh-key = { version = "0.6", features = ["getrandom"] }
 
 [build-dependencies]
 build_cfg = "1.1.0"
-chrono = "0.4"
+jiff = { version = "1.0", default-features = false, features = ["std"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.build-dependencies]
 glibc_version = "0.1.2"

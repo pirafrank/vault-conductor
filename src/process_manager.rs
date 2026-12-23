@@ -1,5 +1,5 @@
 use crate::{config::Config, file_manager::*};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use log::{debug, info};
 use std::{
     path::PathBuf,

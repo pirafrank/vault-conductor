@@ -1,16 +1,16 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use log::{debug, warn};
+use rsa::BoxedUint;
 use rsa::pkcs1v15::SigningKey;
 use rsa::sha2::{Sha256, Sha512};
 use rsa::signature::{SignatureEncoding as _, Signer as _};
 use rsa::traits::PublicKeyParts;
-use rsa::BoxedUint;
 use signature::Signer;
 use ssh_agent_lib::agent::Session;
 use ssh_agent_lib::error::AgentError;
 use ssh_agent_lib::proto::{
-    Extension, Identity, PublicCredential, SignRequest, RSA_SHA2_256, RSA_SHA2_512,
+    Extension, Identity, PublicCredential, RSA_SHA2_256, RSA_SHA2_512, SignRequest,
 };
 use ssh_key::private::{KeypairData, RsaKeypair};
 use ssh_key::{Algorithm, HashAlg, Mpint, PrivateKey, Signature};
@@ -333,8 +333,8 @@ mod tests {
     use rand_core::OsRng;
     use rsa::pkcs1v15::VerifyingKey;
     use signature::Verifier;
-    use ssh_key::private::Ed25519Keypair;
     use ssh_key::LineEnding;
+    use ssh_key::private::Ed25519Keypair;
 
     #[derive(Clone)]
     struct MockFetcher {

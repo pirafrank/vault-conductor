@@ -33,6 +33,7 @@ class ReleaseAssetsTests(unittest.TestCase):
                 {
                     "artifact": {
                         "name": archive.name,
+                        "target": "example-target",
                         "sha256": sha256(archive),
                         "size_bytes": archive.stat().st_size,
                     }
@@ -79,6 +80,21 @@ class ReleaseAssetsTests(unittest.TestCase):
         """Reject an incomplete release asset set."""
         (self.source / (self.base + ".spdx.json")).unlink()
         with self.assertRaisesRegex(ValueError, "missing"):
+            self.assemble()
+
+    def test_mismatched_build_record_target_or_archive_is_rejected(self):
+        """Reject a build record whose artifact metadata references another target's archive."""
+        other_target = "other-target"
+        other_base = f"app-0.6.3-{other_target}"
+        self.matrix = {
+            "include": [{"target": "example-target"}, {"target": other_target}]
+        }
+        other_archive = self.source / (other_base + ".tar.gz")
+        other_archive.write_bytes(b"other archive fixture")
+        (self.source / (other_base + ".spdx.json")).write_text("{}")
+        first_record = (self.source / (self.base + ".build-environment.json")).read_text()
+        (self.source / (other_base + ".build-environment.json")).write_text(first_record)
+        with self.assertRaisesRegex(ValueError, "expected target/archive"):
             self.assemble()
 
 

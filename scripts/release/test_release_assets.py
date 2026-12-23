@@ -359,7 +359,14 @@ class EnvironmentTests(unittest.TestCase):
                 return "fixture"
 
             with (
-                patch.dict(os.environ, {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}),
+                patch.dict(
+                    os.environ,
+                    {
+                        "RUNNER_OS": "Linux",
+                        "RUNNER_ARCH": "X64",
+                        "GITHUB_ENV": str(root / "job-env"),
+                    },
+                ),
                 patch("build_environment.command", side_effect=probe),
             ):
                 with self.assertRaisesRegex(ValueError, "exactly one resolved digest"):
@@ -394,7 +401,14 @@ class EnvironmentTests(unittest.TestCase):
                 return "fixture"
 
             with (
-                patch.dict(os.environ, {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}),
+                patch.dict(
+                    os.environ,
+                    {
+                        "RUNNER_OS": "Linux",
+                        "RUNNER_ARCH": "X64",
+                        "GITHUB_ENV": str(root / "job-env"),
+                    },
+                ),
                 patch("build_environment.command", side_effect=probe),
             ):
                 with self.assertRaisesRegex(ValueError, "platform mismatch"):

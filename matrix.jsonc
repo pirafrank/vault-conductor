@@ -7,7 +7,7 @@
         { "os": "ubuntu-24.04", "target": "aarch64-unknown-linux-gnu", "shacmd": "sha256sum", "builder": "cross" },
         { "os": "ubuntu-24.04", "target": "x86_64-unknown-linux-musl", "shacmd": "sha256sum", "builder": "cargo", "rustflags": "--cfg=curve25519_dalek_backend=\"serial\"" },
         { "os": "ubuntu-24.04", "target": "aarch64-unknown-linux-musl", "shacmd": "sha256sum", "builder": "cargo" },
-        { "os": "macos-15", "target": "x86_64-apple-darwin", "shacmd": "shasum -a 256", "builder": "cargo", "rustflags": "--cfg=curve25519_dalek_backend=\"serial\"" },
-        { "os": "macos-15", "target": "aarch64-apple-darwin", "shacmd": "shasum -a 256", "builder": "cargo" }
+        { "os": "nomac", "target": "x86_64-apple-darwin", "shacmd": "shasum -a 256", "builder": "cargo", "rustflags": "--cfg=curve25519_dalek_backend=\"serial\"" },
+        { "os": "nomac", "target": "aarch64-apple-darwin", "shacmd": "shasum -a 256", "builder": "cargo" }
     ]
 }

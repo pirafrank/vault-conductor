@@ -1,0 +1,22 @@
+name: Security note (non-vulnerability)
+description: Discuss security hardening or non-sensitive security improvements
+title: "[security]: "
+labels: ["security"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **WARNING**: Do **not** report security vulnerabilities here.
+        > Use GitHub Security Advisories as described in [SECURITY.md](https://github.com/pirafrank/vault-conductor/blob/main/SECURITY.md).
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the security hardening idea or question.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Any relevant references, threat model notes, or trade-offs.

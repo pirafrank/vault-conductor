@@ -44,6 +44,10 @@ jobs:
       - name: Perform CI checks
         run: just ci
 
+      - name: Verify man page generation
+        if: runner.os == 'Linux'
+        run: just man && test -s man/vault-conductor.1
+
       - name: Setup release script test environment
         if: runner.os == 'Linux'
         run: scripts/release/setup_venv.sh

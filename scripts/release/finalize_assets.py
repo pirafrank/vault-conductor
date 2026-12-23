@@ -28,7 +28,7 @@ def archive_extension(target):
 def finalize(source, destination, name, version, matrix):
     """Assemble release assets and write their checksums."""
     destination.mkdir(parents=True, exist_ok=False)
-    expected = set()
+    expected = {f"{name}.1"}
     records = []
     for entry in matrix["include"]:
         target = entry["target"]

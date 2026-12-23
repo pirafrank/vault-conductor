@@ -70,3 +70,6 @@ id_rsa*
 __pycache__/
 .pytest_cache/
 scripts/release/.venv/
+
+# generated man pages
+man/

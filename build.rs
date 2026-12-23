@@ -4,6 +4,7 @@ use std::{env, process::Command};
 #[macro_use]
 extern crate build_cfg;
 
+/// Detects the host glibc version for GNU targets and exposes it via `GLIBC_VERSION`.
 fn get_glibc_version() -> Option<String> {
     // Set the glibc version if applicable
     if build_cfg!(target_env = "gnu") {
@@ -17,6 +18,7 @@ fn get_glibc_version() -> Option<String> {
     }
 }
 
+/// Detects the target C library and linking mode, emitting corresponding rustc env and cfg flags.
 fn c_library_detection() {
     let target = env::var("TARGET").unwrap();
     let is_musl = target.contains("musl");

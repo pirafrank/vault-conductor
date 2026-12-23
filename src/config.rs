@@ -2,17 +2,23 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Default path to the YAML configuration file relative to the user's home directory.
 pub const CONFIG_FILE: &str = ".config/vault-conductor/config.yaml";
 
+/// Configuration loaded from the YAML file and/or environment variables.
 #[derive(Debug, Deserialize)]
 pub struct Config {
+    /// Bitwarden Secrets Manager access token.
     pub bws_access_token: String,
+    /// List of Bitwarden secret UUIDs holding SSH private keys.
     pub bw_secret_ids: Vec<String>,
+    /// Optional Bitwarden server hostname (cloud or self-hosted).
     #[serde(default)]
     pub bw_server_endpoint: Option<String>,
 }
 
 impl Config {
+    /// Loads and validates configuration from `config_file`, the default path, or environment variables.
     pub fn load(config_file: &Option<String>) -> Result<Self> {
         let config_path = match config_file {
             Some(file) => PathBuf::from(file),
@@ -58,6 +64,7 @@ impl Config {
         Ok(config)
     }
 
+    /// Validates that required access token and secret ID settings are present.
     fn validate(&self) -> Result<()> {
         if self.bws_access_token.is_empty() {
             bail!(format!(
@@ -77,11 +84,13 @@ impl Config {
         Ok(())
     }
 
+    /// Returns the default configuration file path under the user's home directory.
     fn get_config_path() -> Result<PathBuf> {
         let home_dir = dirs::home_dir().context("Unable to determine home directory")?;
         Ok(home_dir.join(CONFIG_FILE))
     }
 
+    /// Returns the Bitwarden API URL derived from `bw_server_endpoint`.
     pub fn get_api_url(&self) -> String {
         self.bw_server_endpoint
             .as_ref()
@@ -97,6 +106,7 @@ impl Config {
             .unwrap_or_else(|| "https://api.bitwarden.com".to_string())
     }
 
+    /// Returns the Bitwarden identity URL derived from `bw_server_endpoint`.
     pub fn get_identity_url(&self) -> String {
         self.bw_server_endpoint
             .as_ref()
@@ -113,6 +123,7 @@ impl Config {
     }
 }
 
+/// Ensures the configuration file permissions are no wider than `0600` on Unix systems.
 #[cfg(unix)]
 pub fn inspect_config_permissions(config_path: &PathBuf) -> Result<Option<u32>> {
     use std::os::unix::fs::PermissionsExt;
@@ -138,6 +149,7 @@ pub fn inspect_config_permissions(config_path: &PathBuf) -> Result<Option<u32>> 
     Ok(None)
 }
 
+/// No-op permission check on non-Unix platforms.
 #[cfg(not(unix))]
 pub fn inspect_config_permissions(_config_path: &PathBuf) -> Result<Option<u32>> {
     Ok(None)

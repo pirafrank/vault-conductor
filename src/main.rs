@@ -3,15 +3,21 @@ use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use log::{debug, info};
 
+/// Bitwarden Secrets Manager SSH agent integration.
 mod bitwarden;
+/// Application configuration loading and validation.
 mod config;
+/// PID and Unix socket file management.
 mod file_manager;
+/// Logging initialization and log file path helpers.
 mod logging;
+/// Background daemon process management and log viewing.
 mod process_manager;
 use crate::bitwarden::client_wrapper::start_agent_foreground;
 use crate::logging::setup_logging;
 use crate::process_manager::{show_log_file, start_agent_background, stop_agent};
 
+/// Returns formatted multi-line version information for `--version`.
 fn long_version() -> &'static str {
     Box::leak(
         format!(
@@ -26,6 +32,7 @@ fn long_version() -> &'static str {
     )
 }
 
+/// Arguments for the `start` subcommand.
 #[derive(Parser, Clone)]
 struct StartArgs {
     /// Start the agent in foreground

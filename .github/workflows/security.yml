@@ -3,32 +3,40 @@ name: Security audit
 on:
   push:
     branches:
+      - main
       - pre/**
     paths:
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
+      - '.github/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   pull_request:
     branches:
       - main
     paths:
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
+      - '.github/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   schedule:
     - cron: '0 0 * * 1' # Every Monday at midnight
   workflow_dispatch:
 
-permissions:
-  issues: write
-  checks: write
-  contents: read
-  pull-requests: write
+permissions: {}
 
 jobs:
   security_audit:
+    permissions:
+      issues: write
+      checks: write
+      contents: read
+      pull-requests: write
     name: Security audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: rustsec/audit-check@v2.0.0
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          toolchain: stable
+          rustflags: ""
+      - name: Security audit
+        uses: pirafrank/audit-check-action@v1

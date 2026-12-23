@@ -1,0 +1,61 @@
+name: Get package info
+description: Read app_name and app_version from the [package] table of Cargo.toml.
+
+inputs:
+  manifest-path:
+    description: Path to Cargo.toml
+    required: false
+    default: Cargo.toml
+
+outputs:
+  app_name:
+    description: Package name from Cargo.toml
+    value: ${{ steps.read_info.outputs.app_name }}
+  app_version:
+    description: Package version from Cargo.toml
+    value: ${{ steps.read_info.outputs.app_version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read package metadata from Cargo.toml
+      id: read_info
+      shell: bash
+      env:
+        MANIFEST_PATH: ${{ inputs.manifest-path }}
+      run: |
+        set -euo pipefail
+        if [[ ! -f "$MANIFEST_PATH" ]]; then
+          echo "ERROR: Manifest not found: $MANIFEST_PATH" >&2
+          exit 1
+        fi
+        python3 - <<'PY'
+        import os
+        import sys
+        import tomllib
+
+        manifest_path = os.environ["MANIFEST_PATH"]
+        with open(manifest_path, "rb") as fh:
+            data = tomllib.load(fh)
+
+        package = data.get("package")
+        if not isinstance(package, dict):
+            print(f"ERROR: Missing [package] table in {manifest_path}", file=sys.stderr)
+            sys.exit(1)
+
+        app_name = package.get("name")
+        app_version = package.get("version")
+        if not isinstance(app_name, str) or not app_name:
+            print(f"ERROR: Missing package.name in {manifest_path}", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(app_version, str) or not app_version:
+            print(f"ERROR: Missing package.version in {manifest_path}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"app_name={app_name}")
+        print(f"app_version={app_version}")
+        output_path = os.environ["GITHUB_OUTPUT"]
+        with open(output_path, "a", encoding="utf-8") as out:
+            out.write(f"app_name={app_name}\n")
+            out.write(f"app_version={app_version}\n")
+        PY

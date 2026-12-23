@@ -65,3 +65,8 @@ id_rsa*
 
 # environment variables
 .envrc
+
+# release script test artifacts
+__pycache__/
+.pytest_cache/
+scripts/release/.venv/

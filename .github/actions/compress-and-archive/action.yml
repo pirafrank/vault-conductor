@@ -1,5 +1,5 @@
 name: Compress and archive
-description: Package a release binary and documentation into a .tar.gz or .zip archive with a SHA-256 checksum file.
+description: Package a release binary and documentation into a .tar.gz or .zip archive.
 
 inputs:
   app-name:
@@ -35,12 +35,6 @@ outputs:
   archive_path:
     description: Path to the generated archive
     value: ${{ steps.archive.outputs.archive_path }}
-  sha256_name:
-    description: Archive SHA-256 checksum filename
-    value: ${{ steps.archive.outputs.sha256_name }}
-  sha256_path:
-    description: Path to the generated SHA-256 checksum file
-    value: ${{ steps.archive.outputs.sha256_path }}
   staging_dir:
     description: Path to the staging directory containing packaged files
     value: ${{ steps.archive.outputs.staging_dir }}
@@ -56,23 +50,9 @@ runs:
         APP_VERSION: ${{ inputs.app-version }}
         BIN_NAME: ${{ inputs.bin-name }}
         TARGET: ${{ inputs.target }}
-        SHACMD: ${{ inputs.shacmd }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
       run: |
         set -euo pipefail
-
-        case "$SHACMD" in
-          "sha256sum")
-            SHA_ARGS=(sha256sum)
-            ;;
-          "shasum -a 256")
-            SHA_ARGS=(shasum -a 256)
-            ;;
-          *)
-            echo "ERROR: Unsupported shacmd: $SHACMD" >&2
-            exit 1
-            ;;
-        esac
 
         FILENAME_BASE="${APP_NAME}-${APP_VERSION}-${TARGET}"
         STAGING_DIR="${OUTPUT_DIR}/release"
@@ -114,23 +94,13 @@ runs:
         fi
 
         ARCHIVE_PATH="${OUTPUT_DIR}/${ARCHIVE_NAME}"
-        SHA256_NAME="${ARCHIVE_NAME}.sha256"
-        SHA256_PATH="${OUTPUT_DIR}/${SHA256_NAME}"
-
-        (
-          cd "$OUTPUT_DIR"
-          "${SHA_ARGS[@]}" "$ARCHIVE_NAME" > "$SHA256_NAME"
-        )
 
         {
           echo "filename_base=${FILENAME_BASE}"
           echo "binary_path=${BINARY_PATH}"
           echo "archive_name=${ARCHIVE_NAME}"
           echo "archive_path=${ARCHIVE_PATH}"
-          echo "sha256_name=${SHA256_NAME}"
-          echo "sha256_path=${SHA256_PATH}"
           echo "staging_dir=${STAGING_DIR}"
         } >> "$GITHUB_OUTPUT"
 
         echo "Created archive: ${ARCHIVE_PATH}"
-        echo "Created checksum: ${SHA256_PATH}"

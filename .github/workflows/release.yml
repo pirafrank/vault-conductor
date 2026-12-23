@@ -100,9 +100,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          python3 scripts/release/build_environment.py prepare-cross \
-            --target "$TARGET" \
-            --output _temp/cross-context.json
+          python3 scripts/release/build_environment.py prepare-cross --target "$TARGET"
 
       - name: Build for release using ${{ matrix.builder }}
         shell: bash
@@ -144,31 +142,17 @@ jobs:
       - name: Collect build environment metadata
         shell: bash
         env:
-          APP_NAME: ${{ needs.checks.outputs.APP_NAME }}
-          APP_VERSION: ${{ needs.checks.outputs.APP_VERSION }}
-          BIN_NAME: ${{ env.BIN_NAME }}
           TARGET: ${{ matrix.target }}
           BUILDER: ${{ matrix.builder }}
-          BINARY_PATH: ${{ steps.archive.outputs.binary_path }}
-          ARCHIVE_PATH: ${{ steps.archive.outputs.archive_path }}
-          FILENAME_BASE: ${{ steps.archive.outputs.filename_base }}
+          RUNNER_LABEL: ${{ matrix.os }}
+          MATRIX_ENTRY: ${{ toJson(matrix) }}
+          ARCHIVE: ${{ steps.archive.outputs.archive_path }}
+          RECORD: _temp/${{ steps.archive.outputs.filename_base }}.build-environment.json
         run: |
           set -euo pipefail
-          args=(
-            --app-name "$APP_NAME"
-            --app-version "$APP_VERSION"
-            --bin-name "$BIN_NAME"
-            --target "$TARGET"
-            --builder "$BUILDER"
-            --binary-path "$BINARY_PATH"
-            --archive-path "$ARCHIVE_PATH"
-            --sbom-path "_temp/${FILENAME_BASE}.spdx.json"
-            --output "_temp/${FILENAME_BASE}.build-environment.json"
-          )
-          if [[ "$BUILDER" == "cross" ]]; then
-            args+=(--cross-context _temp/cross-context.json)
-          fi
-          python3 scripts/release/build_environment.py collect "${args[@]}"
+          python3 scripts/release/build_environment.py collect \
+            --target "$TARGET" --builder "$BUILDER" --runner "$RUNNER_LABEL" \
+            --matrix "$MATRIX_ENTRY" --archive "$ARCHIVE" --output "$RECORD"
 
       - name: Attest binary and archive provenance
         uses: actions/attest@v4

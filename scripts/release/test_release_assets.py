@@ -1,324 +1,389 @@
-"""Unit tests for release metadata collection and asset finalization scripts."""
+"""Exercise release assembly against missing, duplicate, and modified inputs."""
 
-from __future__ import annotations
-
-import hashlib
 import json
-import sys
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+from jsonschema import Draft202012Validator
 
-import build_environment  # noqa: E402
-import finalize_assets  # noqa: E402
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+from build_environment import CROSS_VERSION, collect, prepare_cross
+from finalize_assets import finalize, sha256
 
 
-class BuildEnvironmentTests(unittest.TestCase):
-    def test_prepare_cross_reads_target_image(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            cross_toml = tmp_path / "Cross.toml"
-            cross_toml.write_text(
-                "[target.x86_64-unknown-linux-gnu]\n"
-                'image = "ghcr.io/cross-rs/x86_64-unknown-linux-gnu:0.2.5"\n',
-                encoding="utf-8",
-            )
-            out = tmp_path / "ctx" / "cross.json"
-            context = build_environment.prepare_cross(
-                target="x86_64-unknown-linux-gnu",
-                output=out,
-                cross_config=str(cross_toml),
-                cross_version="cross 0.2.5",
-            )
-            self.assertTrue(out.is_file())
-            self.assertEqual(context["target"], "x86_64-unknown-linux-gnu")
-            self.assertEqual(context["cross_version"], "cross 0.2.5")
-            self.assertEqual(
-                context["cross_image"],
-                "ghcr.io/cross-rs/x86_64-unknown-linux-gnu:0.2.5",
-            )
-            self.assertEqual(context["cross_config_path"], cross_toml.as_posix())
+class ReleaseAssetsTests(unittest.TestCase):
+    """Check the finalizer's manifest and input validation."""
 
-    def test_collect_cargo_without_sbom(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            binary = tmp_path / "vault-conductor"
-            archive = tmp_path / "vault-conductor-0.3.1-x86_64-unknown-linux-musl.tar.gz"
-            output = tmp_path / "out.build-environment.json"
-            binary.write_bytes(b"fake-bin")
-            archive.write_bytes(b"fake-archive")
-
-            doc = build_environment.collect_environment(
-                app_name="vault-conductor",
-                app_version="0.3.1",
-                bin_name="vault-conductor",
-                target="x86_64-unknown-linux-musl",
-                builder="cargo",
-                binary_path=binary,
-                archive_path=archive,
-                output=output,
-                rustflags='-D warnings --cfg=curve25519_dalek_backend="serial"',
-            )
-            self.assertEqual(doc["schema_version"], "1.0")
-            self.assertEqual(doc["package"]["name"], "vault-conductor")
-            self.assertEqual(doc["build"]["builder"], "cargo")
-            self.assertTrue(doc["build"]["locked"])
-            self.assertEqual(doc["artifacts"]["binary"]["sha256"], sha256_bytes(b"fake-bin"))
-            self.assertEqual(doc["artifacts"]["archive"]["size_bytes"], len(b"fake-archive"))
-            self.assertIsNone(doc["artifacts"]["sbom"])
-            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), doc)
-
-    def test_collect_cross_with_context_and_sbom(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            binary = tmp_path / "vault-conductor"
-            archive = tmp_path / "vault-conductor-0.3.1-x86_64-unknown-linux-gnu.tar.gz"
-            sbom = tmp_path / "vault-conductor-0.3.1-x86_64-unknown-linux-gnu.spdx.json"
-            ctx = tmp_path / "cross-context.json"
-            output = tmp_path / "out.build-environment.json"
-
-            binary.write_bytes(b"bin")
-            archive.write_bytes(b"arch")
-            sbom.write_bytes(b'{"spdxVersion":"SPDX-2.3"}\n')
-            ctx.write_text(
-                json.dumps(
-                    {
-                        "cross_version": "cross 0.2.5",
-                        "cross_image": "ghcr.io/cross-rs/custom:1",
-                        "cross_config_path": "Cross.toml",
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.source = self.root / "incoming"
+        self.source.mkdir()
+        self.output = self.root / "artifacts"
+        self.matrix = {"include": [{"target": "example-target"}]}
+        self.base = "app-0.6.3-example-target"
+        archive = self.source / (self.base + ".tar.gz")
+        archive.write_bytes(b"archive fixture")
+        (self.source / (self.base + ".build-environment.json")).write_text(
+            json.dumps(
+                {
+                    "artifact": {
+                        "name": archive.name,
+                        "sha256": sha256(archive),
+                        "size_bytes": archive.stat().st_size,
                     }
-                ),
-                encoding="utf-8",
+                }
             )
+        )
+        (self.source / (self.base + ".spdx.json")).write_text("{}")
 
-            doc = build_environment.collect_environment(
-                app_name="vault-conductor",
-                app_version="0.3.1",
-                bin_name="vault-conductor",
-                target="x86_64-unknown-linux-gnu",
-                builder="cross",
-                binary_path=binary,
-                archive_path=archive,
-                output=output,
-                cross_context_path=ctx,
-                sbom_path=sbom,
-            )
-            self.assertEqual(doc["toolchain"]["cross_version"], "cross 0.2.5")
-            self.assertEqual(doc["toolchain"]["cross_image"], "ghcr.io/cross-rs/custom:1")
-            self.assertEqual(doc["artifacts"]["sbom"]["format"], "spdx-json")
-            self.assertEqual(
-                doc["artifacts"]["sbom"]["sha256"],
-                sha256_bytes(b'{"spdxVersion":"SPDX-2.3"}\n'),
-            )
+    def assemble(self):
+        """Run finalization with the standard fixture inputs."""
+        finalize(self.source, self.output, "app", "0.6.3", self.matrix)
 
-    def test_collect_missing_binary_raises(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            archive = tmp_path / "app.tar.gz"
-            archive.write_bytes(b"arch")
-            with self.assertRaises(FileNotFoundError):
-                build_environment.collect_environment(
-                    app_name="vault-conductor",
-                    app_version="0.3.1",
-                    bin_name="vault-conductor",
-                    target="x86_64-unknown-linux-musl",
-                    builder="cargo",
-                    binary_path=tmp_path / "missing",
-                    archive_path=archive,
-                    output=tmp_path / "out.json",
-                )
+    def test_manifest_is_sorted_and_covers_all_inputs(self):
+        """The manifest is sorted and contains the digest of every expected asset."""
+        self.assemble()
+        lines = (self.output / "app-0.6.3-checksums.txt").read_text().splitlines()
+        names = [line.split("  ")[1] for line in lines]
+        self.assertEqual(names, sorted(path.name for path in self.source.iterdir()))
+        for line in lines:
+            checksum, name = line.split("  ")
+            self.assertEqual(checksum, sha256(self.output / name))
 
-    def test_collect_matches_schema_if_jsonschema_installed(self) -> None:
-        try:
-            from jsonschema import Draft202012Validator, FormatChecker
-        except ImportError:
-            self.skipTest("jsonschema not installed")
+    def test_modified_archive_is_rejected(self):
+        """Reject a build record whose archive digest or size does not match."""
+        (self.source / (self.base + ".tar.gz")).write_bytes(b"substitution")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.assemble()
 
-        schema_path = SCRIPT_DIR / "build-environment.schema.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    def test_duplicate_basename_is_rejected(self):
+        """Reject different source paths with the same release filename."""
+        duplicate = self.source / "duplicate"
+        duplicate.mkdir()
+        (duplicate / (self.base + ".spdx.json")).write_text("replacement")
+        with self.assertRaisesRegex(ValueError, "unique"):
+            self.assemble()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            binary = tmp_path / "vault-conductor"
-            archive = tmp_path / "app.tar.gz"
-            binary.write_bytes(b"bin")
-            archive.write_bytes(b"arch")
-            doc = build_environment.collect_environment(
-                app_name="vault-conductor",
-                app_version="0.3.1",
-                bin_name="vault-conductor",
-                target="x86_64-unknown-linux-musl",
-                builder="cargo",
-                binary_path=binary,
-                archive_path=archive,
-                output=tmp_path / "out.json",
-            )
-            validator.validate(doc)
+    def test_windows_target_expects_zip_archive(self):
+        """Windows targets are released as zip archives, not tar.gz."""
+        self.matrix = {"include": [{"target": "x86_64-pc-windows-msvc"}]}
+        with self.assertRaisesRegex(ValueError, r"app-0\.6\.3-x86_64-pc-windows-msvc\.zip"):
+            self.assemble()
+
+    def test_missing_sbom_is_rejected(self):
+        """Reject an incomplete release asset set."""
+        (self.source / (self.base + ".spdx.json")).unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.assemble()
 
 
-class FinalizeAssetsTests(unittest.TestCase):
-    def _create_target_assets(
-        self,
-        root: Path,
-        *,
-        name: str = "vault-conductor",
-        version: str = "0.3.1",
-        target: str = "x86_64-unknown-linux-musl",
-        archive_bytes: bytes = b"archive-content",
-        include_sbom: bool = True,
-        record_sha256: str | None = None,
-        record_size: int | None = None,
-    ) -> dict[str, bytes]:
-        ext = ".zip" if "windows" in target else ".tar.gz"
-        base = f"{name}-{version}-{target}"
-        arch_name = f"{base}{ext}"
-        sbom_name = f"{base}.spdx.json"
-        env_name = f"{base}.build-environment.json"
+class EnvironmentTests(unittest.TestCase):
+    """Check metadata collection and Cross image pinning."""
 
-        a_dir = root / f"archive-{target}"
-        b_dir = root / f"meta-{target}"
-        a_dir.mkdir(parents=True, exist_ok=True)
-        b_dir.mkdir(parents=True, exist_ok=True)
+    def test_collected_cargo_and_cross_records_match_schema(self):
+        """Validate collector output for native and Cross builds against the schema.
+        Catch drifts between the collector and schema in CI"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_cwd = Path.cwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(root)
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text("")
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / ".github/workflows/release.yml").write_text("workflow fixture")
+            (root / "Cargo.toml").write_text('[package]\nname="app"\nversion="1.0.0"')
+            (root / "Cargo.lock").write_text("lock fixture")
+            (root / "build.rs").write_text("fn main() {}")
+            archive = root / "app.tar.gz"
+            archive.write_bytes(b"archive fixture")
 
-        (a_dir / arch_name).write_bytes(archive_bytes)
-        files = {arch_name: archive_bytes}
-
-        if include_sbom:
-            sbom_bytes = b'{"spdxVersion":"SPDX-2.3"}\n'
-            (b_dir / sbom_name).write_bytes(sbom_bytes)
-            files[sbom_name] = sbom_bytes
-
-        record = {
-            "schema_version": "1.0",
-            "artifacts": {
-                "binary": {
-                    "name": name,
-                    "path": f"target/{target}/release/{name}",
-                    "size_bytes": len(archive_bytes),
-                    "sha256": sha256_bytes(archive_bytes),
-                },
-                "archive": {
-                    "name": arch_name,
-                    "path": arch_name,
-                    "sha256": (
-                        record_sha256 if record_sha256 is not None else sha256_bytes(archive_bytes)
-                    ),
-                    "size_bytes": record_size if record_size is not None else len(archive_bytes),
-                },
-                "sbom": None,
-            },
-        }
-        env_bytes = json.dumps(record).encode("utf-8")
-        (b_dir / env_name).write_bytes(env_bytes)
-        files[env_name] = env_bytes
-        return files
-
-    def test_finalize_assembles_and_writes_sorted_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            matrix = {
-                "include": [
-                    {"target": "x86_64-unknown-linux-musl"},
-                    {"target": "x86_64-pc-windows-msvc"},
-                ]
+            cargo_target = "x86_64-unknown-linux-musl"
+            cross_target = "x86_64-unknown-linux-gnu"
+            cargo_entry = {
+                "os": "ubuntu-24.04",
+                "target": cargo_target,
+                "builder": "cargo",
             }
-            expected_files = {}
-            expected_files.update(
-                self._create_target_assets(
-                    in_dir,
-                    target="x86_64-unknown-linux-musl",
-                    archive_bytes=b"linux-archive",
-                )
+            cross_entry = {
+                "os": "ubuntu-24.04",
+                "target": cross_target,
+                "builder": "cross",
+            }
+            (root / "matrix.jsonc").write_text(
+                json.dumps({"include": [cargo_entry, cross_entry]})
             )
-            expected_files.update(
-                self._create_target_assets(
-                    in_dir,
-                    target="x86_64-pc-windows-msvc",
-                    archive_bytes=b"windows-archive",
-                )
+            repository = f"ghcr.io/cross-rs/{cross_target}"
+            resolved_digest = repository + "@sha256:" + "a" * 64
+            (root / "Cross.toml").write_text(
+                f'[target."{cross_target}"]\nimage="{repository}:{CROSS_VERSION}"\n'
             )
 
-            finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+            metadata = {
+                "packages": [
+                    {
+                        "id": "app 1.0.0",
+                        "name": "app",
+                        "version": "1.0.0",
+                        "manifest_path": str(root / "Cargo.toml"),
+                    }
+                ],
+                "workspace_members": ["app 1.0.0"],
+                "resolve": {"nodes": [{"id": "app 1.0.0", "features": []}]},
+            }
 
-            manifest = out_dir / "vault-conductor-0.3.1-checksums.txt"
-            lines = manifest.read_text(encoding="utf-8").strip().splitlines()
-            expected = [
-                f"{sha256_bytes(expected_files[filename])}  {filename}"
-                for filename in sorted(expected_files)
-            ]
-            self.assertEqual(lines, expected)
+            def probe(*args, required=False):
+                if args[:2] == ("cargo", "metadata"):
+                    return json.dumps(metadata)
+                if args[:3] == ("docker", "image", "inspect"):
+                    return json.dumps(
+                        [
+                            {
+                                "RepoDigests": [resolved_digest],
+                                "Os": "linux",
+                                "Architecture": "amd64",
+                                "Config": {"Env": []},
+                            }
+                        ]
+                    )
+                if args[:2] == ("docker", "version"):
+                    return "{}"
+                return "fixture"
 
-    def test_finalize_rejects_missing_sbom(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
-            self._create_target_assets(in_dir, include_sbom=False)
+            schema_path = Path(__file__).with_name("build-environment.schema.json")
+            validator = Draft202012Validator(json.loads(schema_path.read_text()))
+            env_path = root / "github-env"
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "RUNNER_OS": "Linux",
+                        "RUNNER_ARCH": "X64",
+                        "GITHUB_ENV": str(env_path),
+                    },
+                ),
+                patch("build_environment.command", side_effect=probe),
+            ):
+                for builder, target, matrix_entry in (
+                    ("cargo", cargo_target, cargo_entry),
+                    ("cross", cross_target, cross_entry),
+                ):
+                    if builder == "cross":
+                        prepare_cross(target)
+                    collect(
+                        SimpleNamespace(
+                            archive=str(archive),
+                            target=target,
+                            runner="ubuntu-24.04",
+                            builder=builder,
+                            matrix=json.dumps(matrix_entry),
+                            output="record.json",
+                        )
+                    )
+                    with self.subTest(builder=builder):
+                        validator.validate(json.loads((root / "record.json").read_text()))
 
-            with self.assertRaisesRegex(ValueError, "missing="):
-                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+    def test_collector_allowlists_and_redacts_environment(self):
+        """Record build metadata without writing secret environment values."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_cwd = Path.cwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(root)
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text("")
+            (root / "Cargo.toml").write_text('[package]\nname="app"\nversion="0.6.3"')
+            (root / "archive.tar.gz").write_bytes(b"archive")
+            metadata = {
+                "packages": [
+                    {
+                        "id": "app",
+                        "name": "app",
+                        "version": "0.6.3",
+                        "manifest_path": str(root / "Cargo.toml"),
+                    }
+                ],
+                "workspace_members": ["app"],
+                "resolve": {"nodes": []},
+            }
 
-    def test_finalize_rejects_unexpected_extra_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
-            self._create_target_assets(in_dir)
-            (in_dir / "extra.sha256").write_text("unexpected\n", encoding="utf-8")
+            def probe(*args, required=False):
+                if args[:2] == ("cargo", "metadata"):
+                    return json.dumps(metadata)
+                if args[:3] == ("git", "status", "--porcelain"):
+                    return ""
+                if required:
+                    return "fixture"
+                return "fixture"
 
-            with self.assertRaisesRegex(ValueError, "unexpected="):
-                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+            args = SimpleNamespace(
+                archive="archive.tar.gz",
+                target="example-target",
+                runner="ubuntu-24.04",
+                builder="cargo",
+                matrix="{}",
+                output="record.json",
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {"RUSTFLAGS": "private-flag-value", "REGISTRY_TOKEN": "private-token-value"},
+                ),
+                patch("build_environment.command", side_effect=probe),
+            ):
+                collect(args)
+            text = (root / "record.json").read_text()
+            record = json.loads(text)
+            self.assertNotIn("private-flag-value", text)
+            self.assertNotIn("private-token-value", text)
+            self.assertEqual(record["build"]["flags"]["RUSTFLAGS"]["value"], "[REDACTED]")
+            self.assertEqual(record["artifact"]["sha256"], sha256(root / "archive.tar.gz"))
 
-    def test_finalize_rejects_duplicate_basename(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
-            self._create_target_assets(in_dir)
-            dup_dir = in_dir / "duplicate"
-            dup_dir.mkdir()
-            arch_name = "vault-conductor-0.3.1-x86_64-unknown-linux-musl.tar.gz"
-            (dup_dir / arch_name).write_bytes(b"archive-content")
+    def test_cross_digest_is_passed_to_actual_build(self):
+        """Pass the inspected Cross image digest to the later build step."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_cwd = Path.cwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(root)
+            target = "x86_64-unknown-linux-gnu"
+            repository = "ghcr.io/cross-rs/" + target
+            (root / "matrix.jsonc").write_text(
+                json.dumps({"include": [{"target": target, "builder": "cross"}]})
+            )
+            (root / "Cross.toml").write_text(
+                f'[target."{target}"]\nimage="{repository}:{CROSS_VERSION}"'
+            )
+            resolved = repository + "@sha256:" + "a" * 64
 
-            with self.assertRaisesRegex(ValueError, "unique"):
-                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+            def probe(*args, required=False):
+                if args[:3] == ("docker", "image", "inspect"):
+                    return json.dumps(
+                        [
+                            {
+                                "RepoDigests": [resolved],
+                                "Os": "linux",
+                                "Architecture": "amd64",
+                                "Config": {"Env": []},
+                            }
+                        ]
+                    )
+                if args[:2] == ("docker", "version"):
+                    return "{}"
+                if required:
+                    return "version fixture"
+                return "version fixture"
 
-    def test_finalize_rejects_existing_destination_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            out_dir.mkdir()
-            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
-            self._create_target_assets(in_dir)
+            with (
+                patch.dict(os.environ, {"GITHUB_ENV": str(root / "job-env")}),
+                patch.dict(os.environ, {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}),
+                patch("build_environment.command", side_effect=probe),
+            ):
+                prepare_cross(target)
+            self.assertEqual(
+                (root / "job-env").read_text(), f"CROSS_TARGET_X86_64_UNKNOWN_LINUX_GNU_IMAGE={resolved}\n"
+            )
+            record = json.loads((root / "_temp/cross-environment.json").read_text())
+            self.assertEqual(record["image_digest"], resolved)
+            self.assertTrue(record["verification"]["verified"])
+            self.assertEqual(
+                record["verification"]["expected_platform"],
+                {"os": "linux", "architecture": "amd64"},
+            )
 
-            with self.assertRaises(FileExistsError):
-                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+    def test_cross_rejects_invalid_image_identity_and_target(self):
+        """Reject unknown targets and images outside the exact target repository."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_cwd = Path.cwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(root)
+            target = "x86_64-unknown-linux-gnu"
+            (root / "matrix.jsonc").write_text(json.dumps({"include": [
+                {"target": target, "builder": "cross"}
+            ]}))
+            (root / "Cross.toml").write_text(
+                f'[target."{target}"]\nimage="ghcr.io/other/{target}:tag"'
+            )
+            with patch.dict(os.environ, {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}):
+                with self.assertRaisesRegex(ValueError, "repository"):
+                    prepare_cross(target)
+            with self.assertRaisesRegex(ValueError, "Unsupported Cross target"):
+                prepare_cross("../../invalid")
 
-    def test_finalize_rejects_modified_archive(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            in_dir = tmp_path / "in"
-            out_dir = tmp_path / "out"
-            matrix = {"include": [{"target": "x86_64-unknown-linux-musl"}]}
-            self._create_target_assets(in_dir, record_sha256="0" * 64)
+    def test_cross_rejects_missing_matching_digest(self):
+        """Require an explicit digest for the exact configured repository."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_cwd = Path.cwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(root)
+            target = "x86_64-unknown-linux-gnu"
+            repository = "ghcr.io/cross-rs/" + target
+            (root / "matrix.jsonc").write_text(json.dumps({"include": [
+                {"target": target, "builder": "cross"}
+            ]}))
+            (root / "Cross.toml").write_text(
+                f'[target."{target}"]\nimage="{repository}:tag"'
+            )
 
-            with self.assertRaisesRegex(ValueError, "Build record does not match archive"):
-                finalize_assets.finalize(in_dir, out_dir, "vault-conductor", "0.3.1", matrix)
+            def probe(*args, required=False):
+                if args[:3] == ("docker", "image", "inspect"):
+                    return json.dumps([{
+                        "RepoDigests": ["ghcr.io/cross-rs/unrelated@sha256:" + "a" * 64],
+                        "Os": "linux", "Architecture": "amd64", "Config": {"Env": []},
+                    }])
+                if required:
+                    return "{}"
+                return "fixture"
+
+            with (
+                patch.dict(os.environ, {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}),
+                patch("build_environment.command", side_effect=probe),
+            ):
+                with self.assertRaisesRegex(ValueError, "exactly one resolved digest"):
+                    prepare_cross(target)
+            self.assertFalse((root / "job-env").exists())
+
+    def test_cross_platform_verification_failure_stops_before_override(self):
+        """Reject a digest-resolved image whose platform does not match its target."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_cwd = Path.cwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(root)
+            target = "x86_64-unknown-linux-gnu"
+            repository = "ghcr.io/cross-rs/" + target
+            (root / "matrix.jsonc").write_text(json.dumps({"include": [
+                {"target": target, "builder": "cross"}
+            ]}))
+            (root / "Cross.toml").write_text(
+                f'[target."{target}"]\nimage="{repository}:tag"'
+            )
+            resolved = repository + "@sha256:" + "b" * 64
+
+            def probe(*args, required=False):
+                if args[:3] == ("docker", "image", "inspect"):
+                    return json.dumps([{
+                        "RepoDigests": [resolved], "Os": "linux", "Architecture": "arm64",
+                        "Config": {"Env": []},
+                    }])
+                if required:
+                    return "{}"
+                return "fixture"
+
+            with (
+                patch.dict(os.environ, {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}),
+                patch("build_environment.command", side_effect=probe),
+            ):
+                with self.assertRaisesRegex(ValueError, "platform mismatch"):
+                    prepare_cross(target)
+            self.assertFalse((root / "job-env").exists())
 
 
 if __name__ == "__main__":

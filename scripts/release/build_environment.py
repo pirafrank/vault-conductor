@@ -1,342 +1,350 @@
 #!/usr/bin/env python3
-"""Collect release build-environment metadata for provenance and auditing."""
-
-from __future__ import annotations
+"""Collect allowlisted release build information; never serialize the environment."""
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
-import platform
-import subprocess
-import sys
-import tomllib
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+import re
+import shlex
+import subprocess
+import tomllib
 
-SCHEMA_VERSION = "1.0"
-HASH_CHUNK_SIZE = 65536
-
-
-def utc_now_iso() -> str:
-    """Return the current UTC timestamp in RFC 3339 format."""
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+CONTAINER_RUNTIME = "docker"
+CROSS_VERSION = "0.2.5"
 
 
-def sha256_file(path: Path) -> str:
-    """Compute the lowercase hex SHA-256 digest of a file."""
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(HASH_CHUNK_SIZE), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def artifact_metadata(path: Path) -> dict[str, Any]:
-    """Return size and SHA-256 metadata for an existing artifact file."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Artifact file not found: {path}")
-    return {
-        "name": path.name,
-        "path": path.as_posix(),
-        "size_bytes": path.stat().st_size,
-        "sha256": sha256_file(path),
-    }
-
-
-def run_version_command(cmd: list[str]) -> str | None:
-    """Run a version command and return its first non-empty output line."""
+def command(*args, required=False):
+    """Return stdout, or null for an unavailable optional probe."""
     try:
-        completed = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=15,
+        result = subprocess.run(args, capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        if required:
+            raise
+        return None
+
+
+def digest(path):
+    """Return a file's SHA-256 digest, or None when it does not exist."""
+    path = Path(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def hashed_text(value):
+    """Return the SHA-256 digest of a string."""
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def write(path, data):
+    """Write JSON data as UTF-8, creating parent directories when needed."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def native_tools(prefix=()):
+    """Collect version strings for available native compiler and linker tools."""
+    probes = {
+        "cc": ["cc", "--version"],
+        "gcc": ["gcc", "--version"],
+        "clang": ["clang", "--version"],
+        "ld": ["ld", "--version"],
+        "ar": ["ar", "--version"],
+        "musl_gcc": ["musl-gcc", "--version"],
+    }
+    return {key: command(*prefix, *value) for key, value in probes.items()}
+
+
+def cross_targets():
+    """Return targets configured for the Cross builder in the release matrix."""
+    lines = [
+        line
+        for line in Path("matrix.jsonc").read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("//")
+    ]
+    matrix = json.loads("\n".join(lines))
+    return {entry["target"] for entry in matrix["include"] if entry["builder"] == "cross"}
+
+
+def runner_platform(target):
+    """Map a supported Cross target's runner architecture to its Docker platform."""
+    if target not in cross_targets():
+        raise ValueError(f"Unsupported Cross target: {target}")
+    runner_os = os.environ.get("RUNNER_OS")
+    runner_architecture = os.environ.get("RUNNER_ARCH")
+    if runner_os != "Linux":
+        raise ValueError(f"Cross builds require a Linux runner, got {runner_os!r}")
+    docker_architecture = {"X64": "amd64", "ARM64": "arm64"}.get(runner_architecture)
+    if docker_architecture is None:
+        raise ValueError(f"Unsupported GitHub Actions runner architecture: {runner_architecture!r}")
+    return {"os": "linux", "architecture": docker_architecture}
+
+
+def validate_image_reference(image, target):
+    """Require the exact Cross repository for target and a valid optional tag."""
+    if not isinstance(image, str):
+        raise ValueError("Cross image must be an explicit image reference")
+    repository = f"ghcr.io/cross-rs/{target}"
+    reference_pattern = re.escape(repository) + r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+    if not re.fullmatch(reference_pattern, image):
+        raise ValueError(f"Cross image must use repository {repository} with an optional tag")
+
+
+def resolve_image_digest(repo_digests, repository):
+    """Find and validate the digest corresponding to the requested repository."""
+    matches = [
+        item
+        for item in repo_digests or []
+        if isinstance(item, str) and item.startswith(repository + "@")
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one resolved digest for {repository}")
+    resolved = matches[0]
+    if not re.fullmatch(re.escape(repository) + r"@sha256:[0-9a-f]{64}", resolved):
+        raise ValueError(f"Invalid resolved image digest for {repository}")
+    return resolved
+
+
+def prepare_cross(target):
+    """Pin the Cross image to its resolved digest and record container details."""
+    platform = runner_platform(target)
+    cross_config = Path("Cross.toml")
+    # Cross.toml is optional: without it, default images are used.
+    config = (
+        tomllib.loads(cross_config.read_text(encoding="utf-8")) if cross_config.is_file() else {}
+    )
+    image = (
+        config.get("target", {}).get(target, {}).get(
+            "image", f"ghcr.io/cross-rs/{target}:{CROSS_VERSION}"
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    output = (completed.stdout or completed.stderr).strip()
-    if not output:
-        return None
-    return output.splitlines()[0].strip()
-
-
-def find_cross_config(explicit_path: str | None = None, repo_root: Path | None = None) -> Path | None:
-    """Locate Cross.toml / cross.toml if present."""
-    if explicit_path:
-        path = Path(explicit_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"Cross config not found: {path}")
-        return path
-    root = repo_root or Path.cwd()
-    for candidate in ("Cross.toml", "cross.toml"):
-        path = root / candidate
-        if path.is_file():
-            return path
-    return None
-
-
-def extract_cross_image(config_path: Path, target: str) -> str | None:
-    """Extract the configured container image for a target from Cross.toml."""
-    with config_path.open("rb") as fh:
-        data = tomllib.load(fh)
-    target_table = data.get("target")
-    if isinstance(target_table, dict):
-        per_target = target_table.get(target)
-        if isinstance(per_target, dict) and isinstance(per_target.get("image"), str):
-            return per_target["image"]
-    build_table = data.get("build")
-    if isinstance(build_table, dict) and isinstance(build_table.get("image"), str):
-        return build_table["image"]
-    return None
-
-
-def env_or_none(name: str) -> str | None:
-    """Return a non-empty environment variable value or None."""
-    value = os.environ.get(name)
-    return value if value else None
-
-
-def detect_linker(target: str) -> str | None:
-    """Return an explicitly configured Cargo linker for the target if set."""
-    normalized = target.upper().replace("-", "_")
-    return env_or_none(f"CARGO_TARGET_{normalized}_LINKER")
-
-
-def prepare_cross(
-    target: str,
-    output: Path,
-    cross_config: str | None = None,
-    cross_version: str | None = None,
-) -> dict[str, Any]:
-    """Capture cross-compilation context before invoking `cross build`."""
-    config_path = find_cross_config(cross_config)
-    resolved_image = extract_cross_image(config_path, target) if config_path else None
-    resolved_version = (
-        cross_version if cross_version is not None else run_version_command(["cross", "--version"])
+    )
+    repository = f"ghcr.io/cross-rs/{target}"
+    validate_image_reference(image, target)
+    # Run the container runtime on the host to pull the specified image
+    command(CONTAINER_RUNTIME, "pull", image, required=True)
+    info = json.loads(command(CONTAINER_RUNTIME, "image", "inspect", image, required=True))[0]
+    resolved = resolve_image_digest(info.get("RepoDigests"), repository)
+    observed_platform = {"os": info.get("Os"), "architecture": info.get("Architecture")}
+    verification = {
+        "target": target,
+        "expected_platform": platform,
+        "observed_platform": observed_platform,
+        "image_digest": resolved,
+        "checks": {
+            "target_supported": True,
+            "image_identity": True,
+            "digest_resolved": True,
+            "platform_matches": observed_platform == platform,
+        },
+        "verified": observed_platform == platform,
+    }
+    if not verification["verified"]:
+        raise ValueError(
+            f"Cross image platform mismatch: expected {platform}, observed {observed_platform}"
+        )
+    # Force the subsequent build to use exactly the image inspected here.
+    key = "CROSS_TARGET_" + target.upper().replace("-", "_") + "_IMAGE"
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+        output.write(f"{key}={resolved}\n")
+    prefix = (CONTAINER_RUNTIME, "run", "--rm", "--entrypoint", "/bin/sh", resolved, "-c")
+    linker_key = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_LINKER"
+    container_env = dict(item.split("=", 1) for item in info["Config"]["Env"])
+    linker = container_env.get(linker_key)
+    tools = command(
+        *prefix,
+        "for tool in ${CROSS_TOOLCHAIN_PREFIX}gcc "
+        "${CROSS_TOOLCHAIN_PREFIX}ld ${CROSS_TOOLCHAIN_PREFIX}ar; do "
+        'command -v "$tool" && "$tool" --version; done',
+    )
+    write(
+        "_temp/cross-environment.json",
+        {
+            "image": image,
+            "image_digest": resolved,
+            "container_architecture": info["Architecture"],
+            "verification": verification,
+            "runtime": CONTAINER_RUNTIME,
+            "runtime_versions": json.loads(
+                command(CONTAINER_RUNTIME, "version", "--format", "{{json .}}", required=True)
+            ),
+            "native_toolchain": native_tools((CONTAINER_RUNTIME, "run", "--rm", resolved)),
+            "target_toolchain": tools,
+            "linker": linker,
+            "linker_version": command(
+                CONTAINER_RUNTIME, "run", "--rm", resolved, linker, "--version"
+            )
+            if linker
+            else None,
+            "version": command("cross", "--version", required=True),
+            "installation": {"source": "crates.io", "version": CROSS_VERSION, "locked": True},
+            "config_sha256": digest("Cross.toml"),
+            "custom_dockerfile": None,
+            "base_image": None,
+        },
     )
 
-    context: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "prepared_at": utc_now_iso(),
-        "target": target,
-        "cross_version": resolved_version,
-        "cross_image": resolved_image,
-        "cross_config_path": config_path.as_posix() if config_path else None,
+
+def collect(args):
+    """Collect allowlisted source, runner, toolchain, and dependency metadata."""
+    archive = Path(args.archive)
+    metadata_text = command(
+        "cargo",
+        "metadata",
+        "--locked",
+        "--format-version",
+        "1",
+        "--filter-platform",
+        args.target,
+        required=True,
+    )
+    metadata = json.loads(metadata_text)
+    tree = command("cargo", "tree", "--locked", "--target", args.target, required=True)
+    manifests = {
+        str(Path(package["manifest_path"]).relative_to(Path.cwd())): digest(
+            package["manifest_path"]
+        )
+        for package in metadata["packages"]
+        if package["id"] in metadata["workspace_members"]
     }
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(context, indent=2) + "\n", encoding="utf-8")
-    return context
-
-
-def collect_environment(
-    *,
-    app_name: str,
-    app_version: str,
-    bin_name: str,
-    target: str,
-    builder: str,
-    binary_path: Path,
-    archive_path: Path,
-    output: Path,
-    profile: str = "release",
-    rustflags: str | None = None,
-    locked: bool = True,
-    cross_context_path: Path | None = None,
-    sbom_path: Path | None = None,
-    sbom_format: str = "spdx-json",
-) -> dict[str, Any]:
-    """Assemble and write the build-environment metadata JSON document."""
-    if builder not in ("cargo", "cross"):
-        raise ValueError(f"Unsupported builder: {builder!r} (expected 'cargo' or 'cross')")
-
-    cross_version: str | None = None
-    cross_image: str | None = None
-    cross_config_path: str | None = None
-
-    if cross_context_path is not None:
-        if not cross_context_path.is_file():
-            raise FileNotFoundError(f"Cross context file not found: {cross_context_path}")
-        context = json.loads(cross_context_path.read_text(encoding="utf-8"))
-        cross_version = context.get("cross_version")
-        cross_image = context.get("cross_image")
-        cross_config_path = context.get("cross_config_path")
-    elif builder == "cross":
-        cross_version = run_version_command(["cross", "--version"])
-        config_path = find_cross_config()
-        if config_path:
-            cross_config_path = config_path.as_posix()
-            cross_image = extract_cross_image(config_path, target)
-
-    sbom_entry: dict[str, Any] | None = None
-    if sbom_path is not None:
-        sbom_entry = artifact_metadata(sbom_path)
-        sbom_entry["format"] = sbom_format
-
-    effective_rustflags = rustflags if rustflags is not None else env_or_none("RUSTFLAGS")
-
-    document: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "generated_at": utc_now_iso(),
-        "package": {
-            "name": app_name,
-            "version": app_version,
-            "binary_name": bin_name,
+    github_keys = (
+        "REPOSITORY REPOSITORY_ID WORKFLOW WORKFLOW_REF WORKFLOW_SHA RUN_ID "
+        "RUN_ATTEMPT RUN_NUMBER EVENT_NAME REF REF_NAME SHA ACTOR SERVER_URL"
+    ).split()
+    cargo_config = Path(".cargo/config.toml")
+    config = (
+        tomllib.loads(cargo_config.read_text(encoding="utf-8")) if cargo_config.is_file() else {}
+    )
+    target_config = config.get("target", {}).get(args.target, {})
+    linker_key = "CARGO_TARGET_" + args.target.upper().replace("-", "_") + "_LINKER"
+    linker = os.environ.get(linker_key, target_config.get("linker"))
+    # Flags can contain arbitrary literals, including secrets. Record presence only.
+    flag_keys = (
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CFLAGS",
+        "CXXFLAGS",
+        "LDFLAGS",
+        "CARGO_TARGET_" + args.target.upper().replace("-", "_") + "_RUSTFLAGS",
+        "CFLAGS_" + args.target.replace("-", "_"),
+        "CXXFLAGS_" + args.target.replace("-", "_"),
+    )
+    flags = {
+        key: {"value": "[REDACTED]", "sha256": hashed_text(os.environ[key])}
+        if os.environ.get(key)
+        else None
+        for key in flag_keys
+    }
+    source_dirty = bool(
+        command("git", "status", "--porcelain", "--untracked-files=no", required=True)
+    )
+    record = {
+        "schema_version": 1,
+        "artifact": {
+            "name": archive.name,
+            "target": args.target,
+            "sha256": digest(archive),
+            "size_bytes": archive.stat().st_size,
         },
-        "build": {
-            "target": target,
-            "builder": builder,
-            "profile": profile,
-            "rustflags": effective_rustflags,
-            "locked": locked,
-            "host_os": platform.system(),
-            "host_arch": platform.machine(),
-            "runner_os": env_or_none("RUNNER_OS"),
-            "runner_arch": env_or_none("RUNNER_ARCH"),
-            "ci": {
-                "repository": env_or_none("GITHUB_REPOSITORY"),
-                "workflow": env_or_none("GITHUB_WORKFLOW"),
-                "run_id": env_or_none("GITHUB_RUN_ID"),
-                "run_attempt": env_or_none("GITHUB_RUN_ATTEMPT"),
-                "commit_sha": env_or_none("GITHUB_SHA"),
-                "ref": env_or_none("GITHUB_REF"),
-            },
+        "source": {
+            "repository": os.environ.get("GITHUB_REPOSITORY"),
+            "commit": command("git", "rev-parse", "HEAD", required=True),
+            "tag": os.environ.get("GITHUB_REF_NAME")
+            if os.environ.get("GITHUB_REF_TYPE") == "tag"
+            else None,
+            "worktree_dirty": source_dirty,
+            "submodules": (command("git", "submodule", "status", "--recursive") or "").splitlines(),
+            "lfs_objects": command("git", "lfs", "ls-files", "--long"),
+        },
+        "github_actions": {key.lower(): os.environ.get("GITHUB_" + key) for key in github_keys},
+        "runner": {
+            "runs_on": args.runner,
+            "os": os.environ.get("RUNNER_OS"),
+            "architecture": os.environ.get("RUNNER_ARCH"),
+            "environment": os.environ.get("RUNNER_ENVIRONMENT"),
+            "kernel": command("uname", "-a"),
+            "cpu_architecture": command("uname", "-m"),
+            "os_release": Path("/etc/os-release").read_text(encoding="utf-8")
+            if Path("/etc/os-release").exists()
+            else command("sw_vers"),
+            "image_version": os.environ.get("ImageVersion"),
         },
         "toolchain": {
-            "rustc_version": run_version_command(["rustc", "--version"]),
-            "cargo_version": run_version_command(["cargo", "--version"]),
-            "cross_version": cross_version,
-            "cross_image": cross_image,
-            "cross_config_path": cross_config_path,
-            "linker": detect_linker(target),
-            "python_version": platform.python_version(),
+            "rustc_version_verbose": command("rustc", "-vV", required=True),
+            "cargo_version_verbose": command("cargo", "--version", "--verbose", required=True),
+            "active_toolchain": command("rustup", "show", "active-toolchain", required=True),
+            "toolchains": command("rustup", "toolchain", "list", required=True).splitlines(),
+            "installed_targets": command(
+                "rustup", "target", "list", "--installed", required=True
+            ).splitlines(),
+            "toolchain_files": {p: digest(p) for p in ("rust-toolchain.toml", "rust-toolchain")},
         },
-        "artifacts": {
-            "binary": artifact_metadata(binary_path),
-            "archive": artifact_metadata(archive_path),
-            "sbom": sbom_entry,
+        "build": {
+            "builder": args.builder,
+            "target": args.target,
+            "target_architecture": args.target.split("-")[0],
+            "workspace_packages": [
+                {"name": package["name"], "version": package["version"]}
+                for package in metadata["packages"]
+                if package["id"] in metadata["workspace_members"]
+            ],
+            "command": [args.builder, "build", "--target", args.target, "--release", "--locked"],
+            "profile": "release",
+            "default_features": True,
+            "additional_features": [],
+            "resolved_features": {
+                node["id"]: node["features"] for node in metadata["resolve"]["nodes"]
+            },
+            "flags": flags,
+            "cargo_home": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+            "cargo_target_dir": os.environ.get("CARGO_TARGET_DIR"),
+            "matrix_entry": json.loads(args.matrix),
         },
+        "native_toolchain": {
+            "scope": "host",
+            "versions": native_tools(),
+            "linker": linker,
+            "linker_version": command(*shlex.split(linker), "--version") if linker else None,
+            "macos_sdk_version": command("xcrun", "--sdk", "macosx", "--show-sdk-version"),
+            "xcode_version": command("xcodebuild", "-version"),
+            "active_developer_directory": command("xcode-select", "-p"),
+            "deployment_target": os.environ.get("MACOSX_DEPLOYMENT_TARGET"),
+        },
+        "cross": json.loads(Path("_temp/cross-environment.json").read_text(encoding="utf-8"))
+        if args.builder == "cross"
+        else None,
+        "inputs": {
+            "cargo_lock_sha256": digest("Cargo.lock"),
+            "manifests": manifests,
+            "cargo_config": {p: digest(p) for p in (".cargo/config.toml", ".cargo/config")},
+            "cargo_home_config": {
+                name: digest(Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))) / name)
+                for name in ("config", "config.toml")
+            },
+            "dependency_metadata_sha256": hashed_text(metadata_text),
+            "dependency_tree_sha256": hashed_text(tree),
+            "matrix_sha256": digest("matrix.jsonc"),
+            "build_script_sha256": digest("build.rs"),
+            "collector_sha256": digest(__file__),
+            "workflow_sha256": digest(".github/workflows/release.yml"),
+        },
+        "captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
-    return document
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Create the CLI argument parser."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    prep = subparsers.add_parser(
-        "prepare-cross",
-        help="Capture cross version and config metadata before running `cross build`.",
-    )
-    prep.add_argument("--target", required=True, help="Rust target triple.")
-    prep.add_argument(
-        "--output",
-        type=Path,
-        default=Path("_temp/cross-context.json"),
-        help="Destination JSON path for captured cross context.",
-    )
-    prep.add_argument(
-        "--cross-config",
-        default=None,
-        help="Explicit path to Cross.toml / cross.toml.",
-    )
-    prep.add_argument(
-        "--cross-version",
-        default=None,
-        help="Override detected `cross --version` string.",
-    )
-
-    collect = subparsers.add_parser(
-        "collect",
-        help="Emit <app>-<version>-<target>.build-environment.json after archiving.",
-    )
-    collect.add_argument("--app-name", required=True, help="Package name from Cargo.toml.")
-    collect.add_argument("--app-version", required=True, help="Package version from Cargo.toml.")
-    collect.add_argument("--bin-name", required=True, help="Release binary name.")
-    collect.add_argument("--target", required=True, help="Rust target triple.")
-    collect.add_argument(
-        "--builder",
-        required=True,
-        choices=("cargo", "cross"),
-        help="Build tool used.",
-    )
-    collect.add_argument("--binary-path", type=Path, required=True, help="Path to built binary.")
-    collect.add_argument("--archive-path", type=Path, required=True, help="Path to release archive.")
-    collect.add_argument("--output", type=Path, required=True, help="Output JSON path.")
-    collect.add_argument("--profile", default="release", help="Cargo build profile.")
-    collect.add_argument("--rustflags", default=None, help="Explicit RUSTFLAGS override.")
-    collect.add_argument(
-        "--locked",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Whether `--locked` was passed to cargo/cross.",
-    )
-    collect.add_argument(
-        "--cross-context",
-        type=Path,
-        default=None,
-        help="Path to JSON written by `prepare-cross`.",
-    )
-    collect.add_argument(
-        "--sbom-path",
-        type=Path,
-        default=None,
-        help="Optional path to generated SPDX SBOM JSON.",
-    )
-    collect.add_argument(
-        "--sbom-format",
-        default="spdx-json",
-        help="SBOM format identifier (default: spdx-json).",
-    )
-
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point."""
-    args = build_parser().parse_args(argv)
-    if args.command == "prepare-cross":
-        context = prepare_cross(
-            target=args.target,
-            output=args.output,
-            cross_config=args.cross_config,
-            cross_version=args.cross_version,
-        )
-        print(f"Wrote cross context to {args.output} (target={context['target']})")
-        return 0
-
-    if args.command == "collect":
-        collect_environment(
-            app_name=args.app_name,
-            app_version=args.app_version,
-            bin_name=args.bin_name,
-            target=args.target,
-            builder=args.builder,
-            binary_path=args.binary_path,
-            archive_path=args.archive_path,
-            output=args.output,
-            profile=args.profile,
-            rustflags=args.rustflags,
-            locked=args.locked,
-            cross_context_path=args.cross_context,
-            sbom_path=args.sbom_path,
-            sbom_format=args.sbom_format,
-        )
-        print(f"Wrote build environment metadata to {args.output}")
-        return 0
-
-    print(f"ERROR: Unknown command: {args.command}", file=sys.stderr)
-    return 1
+    write(args.output, record)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("prepare-cross", "collect"))
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--archive")
+    parser.add_argument("--output")
+    parser.add_argument("--runner")
+    parser.add_argument("--builder", choices=("cargo", "cross"))
+    parser.add_argument("--matrix")
+    arguments = parser.parse_args()
+    if arguments.mode == "prepare-cross":
+        prepare_cross(arguments.target)
+    else:
+        collect(arguments)

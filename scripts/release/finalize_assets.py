@@ -51,11 +51,10 @@ def finalize(source, destination, name, version, matrix):
         shutil.copyfile(path, destination / path.name)
     for record_path in destination.glob("*.build-environment.json"):
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        artifact = record["artifacts"]["archive"]
-        archive = destination / artifact["name"]
+        archive = destination / record["artifact"]["name"]
         if (
-            artifact["sha256"] != sha256(archive)
-            or artifact["size_bytes"] != archive.stat().st_size
+            record["artifact"]["sha256"] != sha256(archive)
+            or record["artifact"]["size_bytes"] != archive.stat().st_size
         ):
             raise ValueError(f"Build record does not match archive: {record_path}")
     manifest = destination / f"{name}-{version}-checksums.txt"

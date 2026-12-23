@@ -245,6 +245,21 @@ jobs:
             --version "$APP_VERSION" \
             --matrix "$MATRIX"
 
+      - name: Setup release script validation environment
+        run: scripts/release/setup_venv.sh
+
+      - name: Validate staged build environment records against schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          records=(finalized/*.build-environment.json)
+          if [[ ${#records[@]} -eq 0 ]]; then
+            echo "No build environment records found in finalized/" >&2
+            exit 1
+          fi
+          scripts/release/run_schema_validation.sh "${records[@]}"
+
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.4
 

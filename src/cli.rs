@@ -33,6 +33,14 @@ pub struct StartArgs {
     pub config_file: Option<String>,
 }
 
+/// Arguments for the `status` subcommand.
+#[derive(Parser, Clone)]
+pub struct StatusArgs {
+    /// Emit status output as JSON
+    #[arg(long = "json", default_value = "false")]
+    pub json: bool,
+}
+
 /// Arguments for the `completions` subcommand.
 #[derive(Parser, Clone)]
 pub struct CompletionsArgs {
@@ -79,6 +87,10 @@ pub enum Commands {
     Start(StartArgs),
     /// Stop the background SSH Agent
     Stop,
+    /// Show the status of the SSH Agent
+    Status(StatusArgs),
+    /// Print shell export command for SSH_AUTH_SOCK
+    Env,
     /// Show logs in the terminal
     Logs,
     /// Generate shell completion script to stdout

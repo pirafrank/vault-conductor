@@ -560,7 +560,6 @@ impl AgentLock {
     }
 
     /// Probes whether another process currently holds `agent.lock` without unlinking it.
-    #[allow(dead_code)]
     pub fn is_locked(paths: &RuntimePaths) -> Result<bool> {
         Ok(Self::try_acquire(paths)?.is_none())
     }

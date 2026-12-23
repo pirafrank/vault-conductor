@@ -1,8 +1,11 @@
 use crate::{config::Config, file_manager::*};
 use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, info};
+use serde::Serialize;
+use ssh_agent_lib::blocking::Client as AgentClient;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -15,6 +18,58 @@ use crate::logging::get_log_file_path;
 const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval used while waiting for child readiness.
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Grace period between `SIGTERM` and `SIGKILL` when stopping an agent.
+const STOP_GRACE_PERIOD: Duration = Duration::from_millis(500);
+/// Poll interval while waiting for a stopping agent to exit.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// I/O timeout for the SSH agent liveness probe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Result of probing the SSH agent Unix socket for liveness.
+///
+/// This is strictly a liveness check, not an authentication check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeResult {
+    /// Socket responded with a valid `SSH2_AGENT_IDENTITIES_ANSWER` (type 12).
+    Alive,
+    /// Socket accepted a connection but returned failure, an unexpected frame, or timed out.
+    Failure,
+    /// Socket could not be connected to (missing or refused).
+    Unreachable,
+}
+
+/// High-level lifecycle state reported by the `status` command.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatusKind {
+    /// Lock is held and PID matches the recorded process-instance identity.
+    Running,
+    /// State or socket exists without a verified running agent.
+    Stale,
+    /// No state, lock, or socket is present.
+    Stopped,
+}
+
+/// Structured status output for human and `--json` reporting.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentStatusReport {
+    /// Current lifecycle status.
+    pub status: AgentStatusKind,
+    /// PID recorded in `state.json`, when present.
+    pub pid: Option<i32>,
+    /// Effective Unix socket path.
+    pub socket_path: PathBuf,
+    /// Effective session runtime directory.
+    pub runtime_dir: PathBuf,
+    /// Uptime in seconds derived from `started_at` when running.
+    pub uptime_secs: Option<u64>,
+    /// Whether the socket answered `SSH2_AGENTC_REQUEST_IDENTITIES` with type 12.
+    pub socket_responds: bool,
+    /// Whether `agent.lock` is currently held.
+    pub lock_held: bool,
+    /// Human-readable diagnostic summary.
+    pub message: String,
+}
 
 /// OS-level identity of a specific process instance, used to guard against PID reuse.
 #[allow(dead_code)]
@@ -164,19 +219,66 @@ pub fn matches_process_identity(
     }
 }
 
-/// Check if a process with the given PID is running
-#[cfg(not(windows))]
-fn is_process_running(pid: i32) -> bool {
-    // Send signal 0 to check if process exists without actually sending a signal
-    // Using kill command which is more portable
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+/// Sends `signal` to `pid` via `libc::kill` after rejecting non-positive PIDs.
+/// Returns `Ok(true)` if delivered, `Ok(false)` if the process does not exist (`ESRCH`).
+fn send_signal(pid: i32, signal: i32) -> Result<bool> {
+    if pid <= 0 {
+        bail!("Refusing to signal invalid PID {pid} (must be > 0)");
+    }
+    let rc = unsafe { libc::kill(pid, signal) };
+    if rc == 0 {
+        Ok(true)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(err).with_context(|| format!("Failed to send signal {signal} to PID {pid}"))
+        }
+    }
+}
+
+/// Verifies process-instance identity immediately before sending `signal`.
+///
+/// Returns `Ok(false)` when the process has already exited, and fails closed (`Err`) when
+/// identity cannot be established or does not match the recorded state.
+fn signal_if_verified(
+    pid: i32,
+    expected_start_time: u64,
+    expected_executable_id: &str,
+    signal: i32,
+) -> Result<bool> {
+    match read_process_identity(pid)? {
+        None => Ok(false),
+        Some(actual) => {
+            if actual.start_time != expected_start_time
+                || actual.executable_id != expected_executable_id
+            {
+                bail!(
+                    "Refusing to signal PID {pid}: process identity does not match state.json (possible PID reuse)"
+                );
+            }
+            send_signal(pid, signal)
+        }
+    }
+}
+
+/// Probes `socket_path` with `SSH2_AGENTC_REQUEST_IDENTITIES` using `ssh-agent-lib`'s blocking
+/// codec/client so length-prefixed framing and response codes (12 vs 5 vs 13 vs 14) are handled
+/// strictly according to the SSH agent protocol.
+pub fn probe_ssh_agent(socket_path: &Path) -> ProbeResult {
+    let stream = match UnixStream::connect(socket_path) {
+        Ok(stream) => stream,
+        Err(_) => return ProbeResult::Unreachable,
+    };
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+
+    let mut client = AgentClient::new(stream);
+    match client.request_identities() {
+        Ok(_) => ProbeResult::Alive,
+        Err(_) => ProbeResult::Failure,
+    }
 }
 
 /// Waits for a spawned foreground child to publish a fresh `state.json` matching its PID and
@@ -228,62 +330,274 @@ fn wait_for_child_ready(
     }
 }
 
-/// Stop the agent process
+/// Stop the agent process idempotently, verifying process-instance identity immediately before
+/// both `SIGTERM` and `SIGKILL`. Never unlinks `agent.lock`.
 pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
+    if std::fs::symlink_metadata(&paths.runtime_dir).is_err() {
+        info!("Agent is not running (runtime directory does not exist)");
+        return Ok(());
+    }
+    ensure_runtime_paths(paths)?;
+
     match read_state(paths)? {
         Some(state) => {
             let pid = state.pid;
-            if is_process_running(pid) {
-                info!("Stopping agent with PID: {}", pid);
+            let signaled = signal_if_verified(
+                pid,
+                state.process_start_time,
+                &state.executable_id,
+                libc::SIGTERM,
+            )?;
 
-                // Try to gracefully terminate with SIGTERM
-                let result = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .status();
-
-                match result {
-                    Ok(status) if status.success() => {
-                        // Wait a bit for graceful shutdown
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-
-                        // Check if it's still running
-                        if is_process_running(pid) {
-                            debug!("Process still running, sending SIGKILL");
-                            // Force kill if still running
-                            Command::new("kill")
-                                .arg("-KILL")
-                                .arg(pid.to_string())
-                                .status()
-                                .context("Failed to force kill agent process")?;
+            if signaled {
+                info!("Stopping agent with PID: {pid}");
+                let deadline = Instant::now() + STOP_GRACE_PERIOD;
+                let mut still_ours = true;
+                while Instant::now() < deadline {
+                    match read_process_identity(pid)? {
+                        None => {
+                            still_ours = false;
+                            break;
                         }
-
-                        remove_state_if_owned(paths, &state)?;
-                        remove_dead_socket_safe(&paths.socket_path)?;
-                        info!("Agent stopped successfully");
-                        Ok(())
-                    }
-                    _ => {
-                        // Process might already be dead
-                        remove_state_if_owned(paths, &state)?;
-                        remove_dead_socket_safe(&paths.socket_path)?;
-                        info!("Agent process not found, cleaned up state and socket files");
-                        Ok(())
+                        Some(actual)
+                            if actual.start_time != state.process_start_time
+                                || actual.executable_id != state.executable_id =>
+                        {
+                            // PID was reused by a different process during graceful shutdown.
+                            still_ours = false;
+                            break;
+                        }
+                        Some(_) => std::thread::sleep(STOP_POLL_INTERVAL),
                     }
                 }
+
+                if still_ours {
+                    debug!("Process still running after grace period, sending SIGKILL");
+                    let _ = signal_if_verified(
+                        pid,
+                        state.process_start_time,
+                        &state.executable_id,
+                        libc::SIGKILL,
+                    )?;
+                    std::thread::sleep(STOP_POLL_INTERVAL);
+                }
             } else {
-                debug!("Agent process with PID {} is not running", pid);
+                debug!("Agent process with PID {pid} is no longer running");
+            }
+
+            // Only clean up state and socket once no process holds agent.lock.
+            if let Some(_lock) = AgentLock::try_acquire(paths)? {
                 remove_state_if_owned(paths, &state)?;
                 remove_dead_socket_safe(&paths.socket_path)?;
-                info!("Agent was not running, cleaned up stale state and socket files");
-                Ok(())
+                info!("Agent stopped cleanly");
+            } else {
+                bail!(
+                    "Agent lock {} is still held; refusing to remove state or socket",
+                    paths.lock_path.display()
+                );
             }
-        }
-        None => {
-            info!("Agent is not running (no state file found)");
             Ok(())
         }
+        None => {
+            if let Some(_lock) = AgentLock::try_acquire(paths)? {
+                if is_socket_live(&paths.socket_path)? {
+                    bail!(
+                        "Live agent socket exists at {} without state.json; refusing to unlink",
+                        paths.socket_path.display()
+                    );
+                }
+                remove_dead_socket_safe(&paths.socket_path)?;
+                info!("Agent is not running");
+                Ok(())
+            } else {
+                bail!(
+                    "Agent lock {} is held but state.json is missing; cannot safely stop",
+                    paths.lock_path.display()
+                );
+            }
+        }
     }
+}
+
+/// Queries the current agent lifecycle status without mutating runtime state.
+pub fn query_agent_status(paths: &RuntimePaths) -> Result<AgentStatusReport> {
+    if std::fs::symlink_metadata(&paths.runtime_dir).is_err() {
+        return Ok(AgentStatusReport {
+            status: AgentStatusKind::Stopped,
+            pid: None,
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            uptime_secs: None,
+            socket_responds: false,
+            lock_held: false,
+            message: "Agent is stopped".to_string(),
+        });
+    }
+
+    // Verify existing directory permissions strictly without creating anything.
+    ensure_runtime_dir(&paths.runtime_dir)?;
+
+    let lock_held = if paths.lock_path.exists() {
+        AgentLock::is_locked(paths)?
+    } else {
+        false
+    };
+
+    match read_state(paths) {
+        Ok(Some(state)) => {
+            let probe = probe_ssh_agent(&state.socket_path);
+            let socket_responds = probe == ProbeResult::Alive;
+            match matches_process_identity(
+                state.pid,
+                state.process_start_time,
+                &state.executable_id,
+            ) {
+                Ok(true) if lock_held => Ok(AgentStatusReport {
+                    status: AgentStatusKind::Running,
+                    pid: Some(state.pid),
+                    socket_path: state.socket_path,
+                    runtime_dir: state.runtime_dir,
+                    uptime_secs: Some(current_unix_timestamp().saturating_sub(state.started_at)),
+                    socket_responds,
+                    lock_held,
+                    message: if socket_responds {
+                        "Agent is running".to_string()
+                    } else {
+                        "Agent process is running but socket did not answer probe".to_string()
+                    },
+                }),
+                Ok(true) => Ok(AgentStatusReport {
+                    status: AgentStatusKind::Stale,
+                    pid: Some(state.pid),
+                    socket_path: state.socket_path,
+                    runtime_dir: state.runtime_dir,
+                    uptime_secs: None,
+                    socket_responds,
+                    lock_held,
+                    message: "Process matches state.json but agent.lock is not held".to_string(),
+                }),
+                Ok(false) => Ok(AgentStatusReport {
+                    status: AgentStatusKind::Stale,
+                    pid: Some(state.pid),
+                    socket_path: state.socket_path,
+                    runtime_dir: state.runtime_dir,
+                    uptime_secs: None,
+                    socket_responds,
+                    lock_held,
+                    message: "State file is stale (process exited or PID reused)".to_string(),
+                }),
+                Err(err) => Ok(AgentStatusReport {
+                    status: AgentStatusKind::Stale,
+                    pid: Some(state.pid),
+                    socket_path: state.socket_path,
+                    runtime_dir: state.runtime_dir,
+                    uptime_secs: None,
+                    socket_responds,
+                    lock_held,
+                    message: format!("Unable to verify agent process identity: {err}"),
+                }),
+            }
+        }
+        Ok(None) => {
+            let sock_exists = std::fs::symlink_metadata(&paths.socket_path).is_ok();
+            let probe = if sock_exists {
+                probe_ssh_agent(&paths.socket_path)
+            } else {
+                ProbeResult::Unreachable
+            };
+            let socket_responds = probe == ProbeResult::Alive;
+            if lock_held || sock_exists {
+                Ok(AgentStatusReport {
+                    status: AgentStatusKind::Stale,
+                    pid: None,
+                    socket_path: paths.socket_path.clone(),
+                    runtime_dir: paths.runtime_dir.clone(),
+                    uptime_secs: None,
+                    socket_responds,
+                    lock_held,
+                    message: "state.json is missing while lock or socket is present".to_string(),
+                })
+            } else {
+                Ok(AgentStatusReport {
+                    status: AgentStatusKind::Stopped,
+                    pid: None,
+                    socket_path: paths.socket_path.clone(),
+                    runtime_dir: paths.runtime_dir.clone(),
+                    uptime_secs: None,
+                    socket_responds: false,
+                    lock_held: false,
+                    message: "Agent is stopped".to_string(),
+                })
+            }
+        }
+        Err(err) => Ok(AgentStatusReport {
+            status: AgentStatusKind::Stale,
+            pid: None,
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            uptime_secs: None,
+            socket_responds: false,
+            lock_held,
+            message: format!("State file is unreadable or invalid: {err}"),
+        }),
+    }
+}
+
+/// Prints agent status in human-readable form or as JSON.
+pub fn show_status(paths: &RuntimePaths, json: bool) -> Result<()> {
+    let report = query_agent_status(paths)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).context("Failed to serialize status report")?
+        );
+    } else {
+        let label = match report.status {
+            AgentStatusKind::Running => "running",
+            AgentStatusKind::Stale => "stale",
+            AgentStatusKind::Stopped => "stopped",
+        };
+        println!("Status: {label}");
+        if let Some(pid) = report.pid {
+            println!("PID: {pid}");
+        }
+        println!("Socket: {}", report.socket_path.display());
+        if let Some(uptime) = report.uptime_secs {
+            println!("Uptime: {uptime}s");
+        }
+        println!(
+            "Socket responds: {}",
+            if report.socket_responds { "yes" } else { "no" }
+        );
+        if report.status != AgentStatusKind::Stopped && report.status != AgentStatusKind::Running {
+            println!("Detail: {}", report.message);
+        }
+    }
+    Ok(())
+}
+
+/// Single-quotes a string safely for POSIX shells.
+fn shell_quote_single(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Formats `export SSH_AUTH_SOCK='...'` using the active state's socket path when present, or the
+/// resolved default/overridden socket path otherwise.
+pub fn format_env_export(paths: &RuntimePaths) -> Result<String> {
+    let socket_path = match read_state(paths) {
+        Ok(Some(state)) => state.socket_path,
+        _ => paths.socket_path.clone(),
+    };
+    Ok(format!(
+        "export SSH_AUTH_SOCK={}",
+        shell_quote_single(&socket_path.to_string_lossy())
+    ))
+}
+
+/// Prints the shell export command for `SSH_AUTH_SOCK` to stdout.
+pub fn print_env(paths: &RuntimePaths) -> Result<()> {
+    println!("{}", format_env_export(paths)?);
+    Ok(())
 }
 
 /// Start the agent in a background process using a single-writer readiness protocol.
@@ -437,5 +751,155 @@ mod tests {
         assert!(err.to_string().contains("exited before becoming ready"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn spawn_fake_agent(response: Option<&'static [u8]>, delay: Duration) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("vc-probe-{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let sock = base.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 5];
+                let _ = stream.read_exact(&mut req);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                if let Some(bytes) = response {
+                    let _ = stream.write_all(bytes);
+                }
+            }
+        });
+        (base, sock)
+    }
+
+    #[test]
+    fn test_probe_ssh_agent_parses_protocol_responses() {
+        // SSH2_AGENT_IDENTITIES_ANSWER (type 12) with 0 identities: len=5, type=12, count=0.
+        let (b1, s1) = spawn_fake_agent(
+            Some(&[0x00, 0x00, 0x00, 0x05, 12, 0x00, 0x00, 0x00, 0x00]),
+            Duration::ZERO,
+        );
+        assert_eq!(probe_ssh_agent(&s1), ProbeResult::Alive);
+        let _ = std::fs::remove_dir_all(&b1);
+
+        // SSH_AGENT_FAILURE (type 5): len=1, type=5.
+        let (b2, s2) = spawn_fake_agent(Some(&[0x00, 0x00, 0x00, 0x01, 5]), Duration::ZERO);
+        assert_eq!(probe_ssh_agent(&s2), ProbeResult::Failure);
+        let _ = std::fs::remove_dir_all(&b2);
+
+        // SSH2_AGENTC_SIGN_REQUEST (type 13) is a client request, not a valid identities answer.
+        let (b3, s3) = spawn_fake_agent(Some(&[0x00, 0x00, 0x00, 0x01, 13]), Duration::ZERO);
+        assert_eq!(probe_ssh_agent(&s3), ProbeResult::Failure);
+        let _ = std::fs::remove_dir_all(&b3);
+
+        // Immediate EOF without response.
+        let (b4, s4) = spawn_fake_agent(None, Duration::ZERO);
+        assert_eq!(probe_ssh_agent(&s4), ProbeResult::Failure);
+        let _ = std::fs::remove_dir_all(&b4);
+
+        // Missing socket.
+        assert_eq!(
+            probe_ssh_agent(Path::new("/tmp/vc-nonexistent-probe.sock")),
+            ProbeResult::Unreachable
+        );
+    }
+
+    #[test]
+    fn test_signal_if_verified_refuses_mismatched_identity_and_invalid_pid() {
+        assert!(send_signal(0, libc::SIGTERM).is_err());
+        assert!(send_signal(-1, libc::SIGTERM).is_err());
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let real_id = read_process_identity(pid).unwrap().unwrap();
+
+        // Wrong start time must refuse to signal.
+        let err = signal_if_verified(pid, real_id.start_time + 1, &real_id.executable_id, 0)
+            .expect_err("mismatched identity must fail closed");
+        assert!(err.to_string().contains("possible PID reuse"));
+
+        // Matching identity succeeds with signal 0 (no-op liveness probe).
+        assert!(signal_if_verified(pid, real_id.start_time, &real_id.executable_id, 0).unwrap());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn test_status_reports_stopped_stale_and_running() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("vc-status-{}-{nanos}", std::process::id()));
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+
+        // Stopped when runtime dir does not exist.
+        assert_eq!(
+            query_agent_status(&paths).unwrap().status,
+            AgentStatusKind::Stopped
+        );
+
+        // Stale when dead state.json exists.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let stale = AgentState {
+            pid: 999_999,
+            process_start_time: 1,
+            executable_id: "0:0".to_string(),
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: 1,
+            version: "0.0.0".to_string(),
+        };
+        write_state_atomic(&paths, &stale).unwrap();
+        assert_eq!(
+            query_agent_status(&paths).unwrap().status,
+            AgentStatusKind::Stale
+        );
+
+        // Running when lock is held and identity matches current process.
+        let _lock = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        let id = current_process_identity().unwrap();
+        let live = AgentState {
+            pid: std::process::id() as i32,
+            process_start_time: id.start_time,
+            executable_id: id.executable_id,
+            socket_path: paths.socket_path.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: current_unix_timestamp(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        write_state_atomic(&paths, &live).unwrap();
+        let report = query_agent_status(&paths).unwrap();
+        assert_eq!(report.status, AgentStatusKind::Running);
+        assert_eq!(report.pid, Some(live.pid));
+        assert!(report.lock_held);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_format_env_export_quotes_paths() {
+        let paths = resolve_runtime_paths(
+            Some(Path::new("/tmp/vc-dir")),
+            Some(Path::new("/tmp/it's a dir/agent.sock")),
+        )
+        .unwrap();
+        assert_eq!(
+            format_env_export(&paths).unwrap(),
+            "export SSH_AUTH_SOCK='/tmp/it'\\''s a dir/agent.sock'"
+        );
     }
 }

@@ -24,7 +24,9 @@ use crate::cli::{Cli, Commands};
 use crate::file_manager::resolve_runtime_paths;
 use crate::logging::setup_logging;
 use crate::man::generate_man_page;
-use crate::process_manager::{show_log_file, start_agent_background, stop_agent};
+use crate::process_manager::{
+    print_env, show_log_file, show_status, start_agent_background, stop_agent,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -43,15 +45,28 @@ async fn main() -> Result<()> {
         }
     };
 
-    if let Commands::Completions(args) = command {
-        let mut cmd = Cli::command();
-        generate(
-            args.shell,
-            &mut cmd,
-            env!("CARGO_PKG_NAME"),
-            &mut io::stdout(),
-        );
-        return Ok(());
+    match command {
+        Commands::Completions(args) => {
+            let mut cmd = Cli::command();
+            generate(
+                args.shell,
+                &mut cmd,
+                env!("CARGO_PKG_NAME"),
+                &mut io::stdout(),
+            );
+            return Ok(());
+        }
+        Commands::Status(args) => {
+            let paths = resolve_runtime_paths(cli.runtime_dir.as_deref(), cli.socket.as_deref())
+                .context("Failed to resolve runtime paths")?;
+            return show_status(&paths, args.json).context("Failed to query agent status");
+        }
+        Commands::Env => {
+            let paths = resolve_runtime_paths(cli.runtime_dir.as_deref(), cli.socket.as_deref())
+                .context("Failed to resolve runtime paths")?;
+            return print_env(&paths).context("Failed to resolve SSH_AUTH_SOCK");
+        }
+        _ => {}
     }
 
     // Determine if we're running in foreground mode
@@ -91,7 +106,9 @@ async fn main() -> Result<()> {
         Commands::Logs => {
             show_log_file().context("Failed to open log file")?;
         }
-        Commands::Completions(_) => unreachable!("handled before logging initialization"),
+        Commands::Status(_) | Commands::Env | Commands::Completions(_) => {
+            unreachable!("handled before logging initialization")
+        }
     }
 
     Ok(())

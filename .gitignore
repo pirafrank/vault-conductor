@@ -73,3 +73,7 @@ scripts/release/.venv/
 
 # generated man pages
 man/
+
+# plans
+*plan.md
+

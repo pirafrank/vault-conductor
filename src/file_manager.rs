@@ -118,6 +118,25 @@ fn absolutize_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Normalizes a path lexically by resolving `.` and `..` components without filesystem access.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// Resolves runtime, socket, state, and lock paths using optional CLI overrides.
 ///
 /// Precedence:
@@ -151,9 +170,20 @@ pub fn resolve_runtime_paths(
         None => runtime_dir.join(SOCKET_FILENAME),
     };
 
+    let state_path = runtime_dir.join(STATE_FILENAME);
+    let lock_path = runtime_dir.join(LOCK_FILENAME);
+    let norm_socket = normalize_lexical(&socket_path);
+    if norm_socket == normalize_lexical(&state_path) || norm_socket == normalize_lexical(&lock_path)
+    {
+        bail!(
+            "--socket path {} must not collide with state or lock file",
+            socket_path.display()
+        );
+    }
+
     Ok(RuntimePaths {
-        state_path: runtime_dir.join(STATE_FILENAME),
-        lock_path: runtime_dir.join(LOCK_FILENAME),
+        state_path,
+        lock_path,
         runtime_dir,
         socket_path,
     })
@@ -933,6 +963,27 @@ mod tests {
         assert_eq!(paths.socket_path, cwd.join(rel_sock));
         assert_eq!(paths.state_path, cwd.join(rel_dir).join(STATE_FILENAME));
         assert_eq!(paths.lock_path, cwd.join(rel_dir).join(LOCK_FILENAME));
+    }
+
+    #[test]
+    fn test_resolve_runtime_paths_rejects_state_and_lock_collisions() {
+        let dir = Path::new("/tmp/vc-collision-test");
+        assert!(resolve_runtime_paths(Some(dir), Some(&dir.join(STATE_FILENAME))).is_err());
+        assert!(resolve_runtime_paths(Some(dir), Some(&dir.join(LOCK_FILENAME))).is_err());
+        assert!(
+            resolve_runtime_paths(
+                Some(dir),
+                Some(Path::new("/tmp/vc-collision-test/./sub/../state.json"))
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_runtime_paths(
+                Some(dir),
+                Some(Path::new("/tmp/vc-collision-test/./agent.lock"))
+            )
+            .is_err()
+        );
     }
 
     #[test]

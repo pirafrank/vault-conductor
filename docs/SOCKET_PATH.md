@@ -6,7 +6,7 @@ This document evaluates where `vault-conductor` should place its SSH agent Unix 
 
 ## Current Behaviour
 
-[`src/file_manager.rs`](../src/file_manager.rs) places runtime files inside a UID-verified `0700` session directory (`$XDG_RUNTIME_DIR/vault-conductor` when `$XDG_RUNTIME_DIR` is set and owner-only, otherwise `/tmp/vc-<uid>`):
+[`src/file_manager.rs`](../src/file_manager.rs) places runtime files inside a UID-verified `0700` session directory (`$XDG_RUNTIME_DIR/vault-conductor` when `$XDG_RUNTIME_DIR` is set and non-empty, otherwise `/tmp/vc-<uid>` when `$XDG_RUNTIME_DIR` is unset or empty). An invalid non-empty `$XDG_RUNTIME_DIR` (for example, a relative path or insecure permissions such as `0755`) causes path resolution to fail rather than falling back to `/tmp`; fix the directory permissions/path, unset `$XDG_RUNTIME_DIR`, or pass a valid `--runtime-dir`:
 
 - Socket: `<runtime_dir>/agent.sock` (`0600`)
 - State file: `<runtime_dir>/state.json` (`0600`, written atomically by the foreground agent after bind, recording PID, OS process-instance identity, socket path, runtime dir, start time, and version)

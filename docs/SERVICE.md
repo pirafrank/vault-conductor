@@ -45,6 +45,14 @@ export SSH_AUTH_SOCK="$(vault-conductor socket-path)"
 
 For POSIX shells that prefer a direct export line, `eval "$(vault-conductor env)"` is also supported.
 
+The shell's `XDG_RUNTIME_DIR` must match the service's runtime directory (typically `/run/user/$(id -u)` for `%t`). If your shell has a different environment (for example, `XDG_RUNTIME_DIR` is unset), pass the same explicit `--runtime-dir` value to both `socket-path` and `env`:
+
+```sh
+export SSH_AUTH_SOCK="$(vault-conductor --runtime-dir /run/user/$(id -u)/vault-conductor socket-path)"
+# or
+eval "$(vault-conductor --runtime-dir /run/user/$(id -u)/vault-conductor env)"
+```
+
 Alternatively, pass `--socket /PATH/TO/agent.sock` (inside a private directory owned by your user with no group/other permissions) to both the service `ExecStart` and client commands.
 
 ## Manage or disable

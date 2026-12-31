@@ -77,7 +77,7 @@ pub struct AgentStatusReport {
 pub struct ProcessIdentity {
     /// OS start-time token (`starttime` ticks on Linux, epoch microseconds on macOS).
     pub start_time: u64,
-    /// Executable fingerprint (`dev:ino` when readable, otherwise canonical path).
+    /// Executable fingerprint (`dev:ino` on Linux, executable path on macOS).
     pub executable_id: String,
 }
 
@@ -188,10 +188,7 @@ pub fn read_process_identity(pid: i32) -> Result<Option<ProcessIdentity>> {
     }
     let exe_path = std::str::from_utf8(&path_buf[..path_len as usize])
         .with_context(|| format!("Non-UTF-8 executable path for PID {pid}"))?;
-    let executable_id = match std::fs::metadata(exe_path) {
-        Ok(meta) => format!("{}:{}", meta.dev(), meta.ino()),
-        Err(_) => exe_path.to_string(),
-    };
+    let executable_id = exe_path.to_string();
 
     Ok(Some(ProcessIdentity {
         start_time,

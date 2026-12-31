@@ -54,10 +54,15 @@ fn ensure_log_dir(log_dir: &Path) -> Result<()> {
                 )
             })?;
         }
-        DirBuilder::new()
-            .mode(0o700)
-            .create(log_dir)
-            .with_context(|| format!("Failed to create log directory: {}", log_dir.display()))?;
+        match DirBuilder::new().mode(0o700).create(log_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to create log directory: {}", log_dir.display())
+                });
+            }
+        }
     }
 
     let metadata = fs::symlink_metadata(log_dir).with_context(|| {

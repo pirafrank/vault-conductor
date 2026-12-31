@@ -606,24 +606,71 @@ fn shell_quote_single(value: &str) -> String {
 }
 
 /// Returns the effective socket path from `state.json` when present, or the resolved
-/// default/overridden socket path otherwise.
-pub fn resolve_effective_socket_path(paths: &RuntimePaths) -> PathBuf {
-    match read_state(paths) {
-        Ok(Some(state)) => state.socket_path,
-        _ => paths.socket_path.clone(),
+/// default/overridden socket path when the runtime directory or state file does not yet exist.
+///
+/// Validates the runtime directory when it exists and validates the selected socket path (type,
+/// owner, and parent directory) when the socket exists, propagating inspection and state errors.
+pub fn resolve_effective_socket_path(paths: &RuntimePaths) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(&paths.runtime_dir) {
+        Ok(_) => ensure_runtime_dir(&paths.runtime_dir)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(paths.socket_path.clone());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to inspect runtime directory: {}",
+                    paths.runtime_dir.display()
+                )
+            });
+        }
     }
+
+    let socket_path = match read_state(paths)? {
+        Some(state) => state.socket_path,
+        None => paths.socket_path.clone(),
+    };
+
+    match std::fs::symlink_metadata(&socket_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                bail!(
+                    "Socket path is not a Unix domain socket (or is a symlink): {}",
+                    socket_path.display()
+                );
+            }
+            let uid = current_uid();
+            if meta.uid() != uid {
+                bail!(
+                    "Socket {} is owned by UID {}, expected UID {}",
+                    socket_path.display(),
+                    meta.uid(),
+                    uid
+                );
+            }
+            verify_socket_parent(&socket_path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("Failed to inspect socket path: {}", socket_path.display())
+            });
+        }
+    }
+
+    Ok(socket_path)
 }
 
 /// Prints the effective SSH agent socket path to stdout.
 pub fn print_socket_path(paths: &RuntimePaths) -> Result<()> {
-    println!("{}", resolve_effective_socket_path(paths).display());
+    println!("{}", resolve_effective_socket_path(paths)?.display());
     Ok(())
 }
 
 /// Formats `export SSH_AUTH_SOCK='...'` using the active state's socket path when present, or the
 /// resolved default/overridden socket path otherwise.
 pub fn format_env_export(paths: &RuntimePaths) -> Result<String> {
-    let socket_path = resolve_effective_socket_path(paths);
+    let socket_path = resolve_effective_socket_path(paths)?;
     Ok(format!(
         "export SSH_AUTH_SOCK={}",
         shell_quote_single(&socket_path.to_string_lossy())
@@ -1105,7 +1152,10 @@ mod tests {
         let paths = resolve_runtime_paths(Some(&base), None).unwrap();
 
         // Falls back to resolved default when state.json is absent.
-        assert_eq!(resolve_effective_socket_path(&paths), paths.socket_path);
+        assert_eq!(
+            resolve_effective_socket_path(&paths).unwrap(),
+            paths.socket_path
+        );
 
         // Prefers socket_path recorded in state.json when present.
         let custom_sock = base.join("custom.sock");
@@ -1119,7 +1169,16 @@ mod tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
         write_state_atomic(&paths, &state).unwrap();
-        assert_eq!(resolve_effective_socket_path(&paths), custom_sock);
+        assert_eq!(resolve_effective_socket_path(&paths).unwrap(), custom_sock);
+
+        // Fails closed when state.json is invalid instead of falling back.
+        std::fs::write(&paths.state_path, "{ invalid json").unwrap();
+        assert!(resolve_effective_socket_path(&paths).is_err());
+
+        // Fails closed when the selected path is not a Unix domain socket.
+        std::fs::remove_file(&paths.state_path).unwrap();
+        std::fs::write(&paths.socket_path, "not a socket").unwrap();
+        assert!(resolve_effective_socket_path(&paths).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }

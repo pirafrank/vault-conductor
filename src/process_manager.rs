@@ -396,7 +396,7 @@ pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
             }
 
             // Only clean up state and socket once no process holds agent.lock.
-            if let Some(_lock) = AgentLock::try_acquire(paths)? {
+            if let Some(_lock) = AgentLock::try_acquire_with_retry(paths, STOP_GRACE_PERIOD)? {
                 remove_state_if_owned(paths, &state)?;
                 remove_dead_socket_safe(&state.socket_path)?;
                 info!("Agent stopped cleanly");
@@ -409,7 +409,7 @@ pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
             Ok(())
         }
         None => {
-            if let Some(_lock) = AgentLock::try_acquire(paths)? {
+            if let Some(_lock) = AgentLock::try_acquire_with_retry(paths, STOP_GRACE_PERIOD)? {
                 if is_socket_live(&paths.socket_path)? {
                     bail!(
                         "Live agent socket exists at {} without state.json; refusing to unlink",

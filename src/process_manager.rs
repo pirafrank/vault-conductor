@@ -333,9 +333,20 @@ pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
     if let Some(legacy) = detect_legacy_agent() {
         warn!("{}", legacy.message);
     }
-    if std::fs::symlink_metadata(&paths.runtime_dir).is_err() {
-        info!("Agent is not running (runtime directory does not exist)");
-        return Ok(());
+    match std::fs::symlink_metadata(&paths.runtime_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            info!("Agent is not running (runtime directory does not exist)");
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to inspect runtime directory: {}",
+                    paths.runtime_dir.display()
+                )
+            });
+        }
     }
     ensure_runtime_paths(paths)?;
 
@@ -388,7 +399,7 @@ pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
             // Only clean up state and socket once no process holds agent.lock.
             if let Some(_lock) = AgentLock::try_acquire(paths)? {
                 remove_state_if_owned(paths, &state)?;
-                remove_dead_socket_safe(&paths.socket_path)?;
+                remove_dead_socket_safe(&state.socket_path)?;
                 info!("Agent stopped cleanly");
             } else {
                 bail!(
@@ -421,17 +432,28 @@ pub fn stop_agent(paths: &RuntimePaths) -> Result<()> {
 
 /// Queries the current agent lifecycle status without mutating runtime state.
 pub fn query_agent_status(paths: &RuntimePaths) -> Result<AgentStatusReport> {
-    if std::fs::symlink_metadata(&paths.runtime_dir).is_err() {
-        return Ok(AgentStatusReport {
-            status: AgentStatusKind::Stopped,
-            pid: None,
-            socket_path: paths.socket_path.clone(),
-            runtime_dir: paths.runtime_dir.clone(),
-            uptime_secs: None,
-            socket_responds: false,
-            lock_held: false,
-            message: "Agent is stopped".to_string(),
-        });
+    match std::fs::symlink_metadata(&paths.runtime_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AgentStatusReport {
+                status: AgentStatusKind::Stopped,
+                pid: None,
+                socket_path: paths.socket_path.clone(),
+                runtime_dir: paths.runtime_dir.clone(),
+                uptime_secs: None,
+                socket_responds: false,
+                lock_held: false,
+                message: "Agent is stopped".to_string(),
+            });
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to inspect runtime directory: {}",
+                    paths.runtime_dir.display()
+                )
+            });
+        }
     }
 
     // Verify existing directory permissions strictly without creating anything.
@@ -1099,6 +1121,39 @@ mod tests {
         };
         write_state_atomic(&paths, &state).unwrap();
         assert_eq!(resolve_effective_socket_path(&paths), custom_sock);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_stop_agent_removes_recorded_custom_socket() {
+        let base = short_test_dir();
+        let paths = resolve_runtime_paths(Some(&base), None).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+
+        let custom_sock = base.join("custom.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&custom_sock).unwrap();
+        drop(listener);
+        assert!(custom_sock.exists());
+
+        let state = AgentState {
+            pid: 999_999,
+            process_start_time: 1,
+            executable_id: "0:0".to_string(),
+            socket_path: custom_sock.clone(),
+            runtime_dir: paths.runtime_dir.clone(),
+            started_at: 1,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        write_state_atomic(&paths, &state).unwrap();
+
+        stop_agent(&paths).expect("stop should clean up state and recorded custom socket");
+        assert!(!paths.state_path.exists());
+        assert!(!custom_sock.exists());
+        assert!(paths.lock_path.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

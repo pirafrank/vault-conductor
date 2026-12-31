@@ -5,7 +5,6 @@ use serde::Serialize;
 use ssh_agent_lib::blocking::Client as AgentClient;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::net::UnixStream;
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -264,7 +263,7 @@ fn signal_if_verified(
 /// codec/client so length-prefixed framing and response codes (12 vs 5 vs 13 vs 14) are handled
 /// strictly according to the SSH agent protocol.
 pub fn probe_ssh_agent(socket_path: &Path) -> ProbeResult {
-    let stream = match UnixStream::connect(socket_path) {
+    let stream = match connect_unix_with_timeout(socket_path, PROBE_TIMEOUT) {
         Ok(stream) => stream,
         Err(_) => return ProbeResult::Unreachable,
     };

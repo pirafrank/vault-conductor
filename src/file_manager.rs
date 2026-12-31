@@ -640,7 +640,7 @@ pub fn is_socket_live(socket_path: &Path) -> Result<bool> {
     }
 
     match connect_unix_with_timeout(socket_path, std::time::Duration::from_secs(2)) {
-        Ok(()) => Ok(true),
+        Ok(_stream) => Ok(true),
         Err(err) if err.kind() == ErrorKind::ConnectionRefused => Ok(false),
         Err(err) => Err(err).with_context(|| {
             format!(
@@ -655,10 +655,10 @@ pub fn is_socket_live(socket_path: &Path) -> Result<bool> {
 ///
 /// On Linux, a blocking `connect(2)` waits when the listener's accept queue is full unless
 /// `SO_SNDTIMEO` bounds the wait.
-fn connect_unix_with_timeout(
+pub fn connect_unix_with_timeout(
     socket_path: &Path,
     timeout: std::time::Duration,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::os::unix::net::UnixStream> {
     use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
 
@@ -736,7 +736,7 @@ fn connect_unix_with_timeout(
     if connect_rc < 0 {
         Err(std::io::Error::last_os_error())
     } else {
-        Ok(())
+        Ok(std::os::unix::net::UnixStream::from(owned_fd))
     }
 }
 

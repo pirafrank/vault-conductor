@@ -107,6 +107,17 @@ fn resolve_default_runtime_dir(xdg_runtime_dir: Option<&OsStr>, uid: u32) -> Res
     Ok(PathBuf::from(format!("/tmp/vc-{uid}")))
 }
 
+/// Converts a relative path override into an absolute path using the current working directory.
+fn absolutize_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .context("Failed to determine current working directory")?
+            .join(path))
+    }
+}
+
 /// Resolves runtime, socket, state, and lock paths using optional CLI overrides.
 ///
 /// Precedence:
@@ -122,7 +133,7 @@ pub fn resolve_runtime_paths(
             if dir.as_os_str().is_empty() {
                 bail!("--runtime-dir must not be empty");
             }
-            dir.to_path_buf()
+            absolutize_path(dir)?
         }
         None => {
             let xdg = std::env::var_os("XDG_RUNTIME_DIR");
@@ -135,7 +146,7 @@ pub fn resolve_runtime_paths(
             if sock.as_os_str().is_empty() {
                 bail!("--socket must not be empty");
             }
-            sock.to_path_buf()
+            absolutize_path(sock)?
         }
         None => runtime_dir.join(SOCKET_FILENAME),
     };
@@ -598,8 +609,8 @@ pub fn is_socket_live(socket_path: &Path) -> Result<bool> {
         );
     }
 
-    match std::os::unix::net::UnixStream::connect(socket_path) {
-        Ok(_) => Ok(true),
+    match connect_unix_with_timeout(socket_path, std::time::Duration::from_secs(2)) {
+        Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::ConnectionRefused => Ok(false),
         Err(err) => Err(err).with_context(|| {
             format!(
@@ -607,6 +618,95 @@ pub fn is_socket_live(socket_path: &Path) -> Result<bool> {
                 socket_path.display()
             )
         }),
+    }
+}
+
+/// Connects to a Unix domain socket with `SO_SNDTIMEO` applied before `connect(2)`.
+///
+/// On Linux, a blocking `connect(2)` waits when the listener's accept queue is full unless
+/// `SO_SNDTIMEO` bounds the wait.
+fn connect_unix_with_timeout(
+    socket_path: &Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_bytes = socket_path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "Socket path exceeds sun_path limit ({} >= {} bytes): {}",
+                path_bytes.len(),
+                addr.sun_path.len(),
+                socket_path.display()
+            ),
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = *src as libc::c_char;
+    }
+
+    #[cfg(target_os = "linux")]
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    #[cfg(not(target_os = "linux"))]
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly created, uniquely owned socket descriptor.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let flags = unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe {
+            libc::fcntl(
+                owned_fd.as_raw_fd(),
+                libc::F_SETFD,
+                flags | libc::FD_CLOEXEC,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: 0,
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            owned_fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&tv as *const libc::timeval).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    let connect_rc = unsafe {
+        libc::connect(
+            owned_fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if connect_rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -818,6 +918,21 @@ mod tests {
         assert!(ensure_runtime_dir(&file).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_resolve_runtime_paths_absolutizes_relative_overrides() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel_dir = Path::new("nonexistent-vc-runtime-dir");
+        let rel_sock = Path::new("nested/custom.sock");
+        let paths = resolve_runtime_paths(Some(rel_dir), Some(rel_sock)).unwrap();
+
+        assert!(paths.runtime_dir.is_absolute());
+        assert_eq!(paths.runtime_dir, cwd.join(rel_dir));
+        assert!(paths.socket_path.is_absolute());
+        assert_eq!(paths.socket_path, cwd.join(rel_sock));
+        assert_eq!(paths.state_path, cwd.join(rel_dir).join(STATE_FILENAME));
+        assert_eq!(paths.lock_path, cwd.join(rel_dir).join(LOCK_FILENAME));
     }
 
     #[test]

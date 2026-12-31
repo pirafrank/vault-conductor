@@ -61,7 +61,7 @@ fn acquire_agent_lock(paths: &RuntimePaths) -> Result<AgentLock> {
             .with_context(|| format!("Invalid {LOCK_FD_ENV} value: {raw}"))?;
         AgentLock::try_acquire_from_inherited_fd(paths, fd)?
     } else {
-        AgentLock::try_acquire(paths)?
+        AgentLock::try_acquire_with_retry(paths, std::time::Duration::from_millis(200))?
     };
 
     lock.ok_or_else(|| {

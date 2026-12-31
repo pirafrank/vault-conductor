@@ -600,6 +600,25 @@ impl AgentLock {
         }
     }
 
+    /// Attempts to acquire `agent.lock`, retrying briefly if another process (such as a `status`
+    /// probe) holds it transiently. Returns `Ok(None)` if the lock remains held past `timeout`.
+    pub fn try_acquire_with_retry(
+        paths: &RuntimePaths,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Self>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let poll_interval = std::time::Duration::from_millis(5);
+        loop {
+            if let Some(lock) = Self::try_acquire(paths)? {
+                return Ok(Some(lock));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(poll_interval);
+        }
+    }
+
     /// Probes whether another process currently holds `agent.lock` without unlinking it.
     pub fn is_locked(paths: &RuntimePaths) -> Result<bool> {
         Ok(Self::try_acquire(paths)?.is_none())
@@ -1196,6 +1215,19 @@ mod tests {
 
         remove_state_if_owned(&paths, &owner).unwrap();
         assert_eq!(read_state(&paths).unwrap(), None);
+
+        // Verify lock acquisition succeeds after a transient holder releases it.
+        let transient_lock = AgentLock::try_acquire(&paths).unwrap().unwrap();
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(transient_lock);
+        });
+        let retried =
+            AgentLock::try_acquire_with_retry(&paths, std::time::Duration::from_millis(250))
+                .expect("retry lock acquisition should not error");
+        assert!(retried.is_some());
+        release_thread.join().unwrap();
+        drop(retried);
 
         let _ = fs::remove_dir_all(&base);
     }

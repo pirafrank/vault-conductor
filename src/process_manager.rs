@@ -702,12 +702,13 @@ pub fn start_agent_background(
         warn!("{}", legacy.message);
     }
 
-    let lock = AgentLock::try_acquire(paths)?.ok_or_else(|| {
-        anyhow!(
-            "Agent is already running or starting (lock held on {}). Use 'stop' first.",
-            paths.lock_path.display()
-        )
-    })?;
+    let lock =
+        AgentLock::try_acquire_with_retry(paths, Duration::from_millis(200))?.ok_or_else(|| {
+            anyhow!(
+                "Agent is already running or starting (lock held on {}). Use 'stop' first.",
+                paths.lock_path.display()
+            )
+        })?;
 
     if is_socket_live(&paths.socket_path)? {
         return Err(anyhow!(

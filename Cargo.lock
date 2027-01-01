@@ -4262,6 +4262,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rsa 0.10.0",
  "serde",
+ "serde_json",
  "serde_yaml",
  "signature 2.2.0",
  "ssh-agent-lib",

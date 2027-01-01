@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::fmt;
 use std::path::PathBuf;
 
 /// Default path to the YAML configuration file relative to the user's home directory.
 pub const CONFIG_FILE: &str = ".config/vault-conductor/config.yaml";
 
 /// Configuration loaded from the YAML file and/or environment variables.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct Config {
     /// Bitwarden Secrets Manager access token.
     pub bws_access_token: String,
@@ -15,6 +16,16 @@ pub struct Config {
     /// Optional Bitwarden server hostname (cloud or self-hosted).
     #[serde(default)]
     pub bw_server_endpoint: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("bws_access_token", &"[REDACTED]")
+            .field("bw_secret_ids", &self.bw_secret_ids)
+            .field("bw_server_endpoint", &self.bw_server_endpoint)
+            .finish()
+    }
 }
 
 impl Config {
@@ -157,3 +168,23 @@ pub fn inspect_config_permissions(_config_path: &PathBuf) -> Result<Option<u32>>
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod debug_tests {
+    use super::Config;
+
+    #[test]
+    fn test_config_debug_redacts_access_token() {
+        let secret_token = "super-secret-bws-token-12345";
+        let config = Config {
+            bws_access_token: secret_token.to_string(),
+            bw_secret_ids: vec!["00000000-0000-0000-0000-000000000001".to_string()],
+            bw_server_endpoint: Some("vault.example.com".to_string()),
+        };
+
+        let debug_output = format!("{config:?}");
+        assert!(!debug_output.contains(secret_token));
+        assert!(debug_output.contains("[REDACTED]"));
+        assert!(debug_output.contains("vault.example.com"));
+    }
+}

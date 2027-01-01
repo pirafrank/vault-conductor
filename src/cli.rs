@@ -33,6 +33,14 @@ pub struct StartArgs {
     pub config_file: Option<String>,
 }
 
+/// Arguments for the `status` subcommand.
+#[derive(Parser, Clone)]
+pub struct StatusArgs {
+    /// Emit status output as JSON
+    #[arg(long = "json", default_value = "false")]
+    pub json: bool,
+}
+
 /// Arguments for the `completions` subcommand.
 #[derive(Parser, Clone)]
 pub struct CompletionsArgs {
@@ -59,6 +67,14 @@ pub struct Cli {
     #[arg(long = "generate-man", value_name = "DIR", hide = true)]
     pub generate_man: Option<PathBuf>,
 
+    /// Override the runtime directory for state, lock, and default socket
+    #[arg(long = "runtime-dir", value_name = "DIR", global = true)]
+    pub runtime_dir: Option<PathBuf>,
+
+    /// Override the Unix domain socket path for the SSH agent
+    #[arg(long = "socket", value_name = "PATH", global = true)]
+    pub socket: Option<PathBuf>,
+
     /// Control verbosity level (use -v, -vv, -vvv, or -vvvv for more verbose output)
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,
@@ -71,6 +87,12 @@ pub enum Commands {
     Start(StartArgs),
     /// Stop the background SSH Agent
     Stop,
+    /// Show the status of the SSH Agent
+    Status(StatusArgs),
+    /// Print the effective SSH agent socket path
+    SocketPath,
+    /// Print shell export command for SSH_AUTH_SOCK
+    Env,
     /// Show logs in the terminal
     Logs,
     /// Generate shell completion script to stdout

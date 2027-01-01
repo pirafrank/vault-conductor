@@ -23,11 +23,11 @@ It implements the SSH Agent Protocol as a Unix domain socket server, acting as a
 
 It features:
 
-- **Agent lifecycle**: Runs as a daemon (background) or foreground process, listening on a Unix socket at `/tmp/vc-$(whoami)-ssh-agent.sock`
+- **Agent lifecycle**: Runs as a daemon (background) or foreground process, listening on a Unix socket inside a UID-verified `0700` session directory (`$XDG_RUNTIME_DIR/vault-conductor/agent.sock`, falling back to `/tmp/vc-<uid>/agent.sock`)
 - **Lazy loading of keys**: SSH keys are fetched from Bitwarden via their official Rust SDK only when requested, then cached in memory
 - **Safe SSH operations**: When SSH clients query identities or request signatures, the agent handles requests using the `ssh-agent-lib` crate without ever exposing private keys to disk
-- **Process management**: Background mode spawns a detached child process, tracks PID, and supports graceful shutdown via SIGTERM/SIGINT
-- **Security**: Socket permissions are locked to `0600` (owner-only), keys live only in process memory, and Bitwarden APIs are called using a scoped machine token which you can configure with granular secret access.
+- **Process management**: Background mode holds a lifetime advisory lock (`agent.lock`), waits for the child to publish `state.json` after binding, tracks OS process-instance identity to guard against PID reuse, and supports graceful shutdown via SIGTERM/SIGINT
+- **Security**: Session and log directories are enforced at `0700`, runtime state/lock/socket/log files at `0600`, keys live only in process memory, and Bitwarden APIs are called using a scoped machine token with granular secret access. (Note: SSH agent Unix sockets carry no protocol-level authentication; security relies entirely on filesystem permissions.)
 
 Under the hood, it's built with Tokio for async I/O, uses `ssh-key` crate for cryptographic operations, and supports both Ed25519 and RSA keys in OpenSSH format.
 
@@ -102,9 +102,6 @@ chmod 0600 ~/.config/vault-conductor/config.yaml
 ## Usage
 
 ```sh
-# set SSH Agent env var to vault-conductor socket
-export SSH_AUTH_SOCK="/tmp/vc-$(whoami)-ssh-agent.sock"
-
 # Start in foreground
 # (recommended for first time users to verify config is ok)
 vault-conductor start --fg
@@ -112,11 +109,26 @@ vault-conductor start --fg
 # Start the agent in background
 vault-conductor start
 
+# Export SSH_AUTH_SOCK for the active session (no eval)
+export SSH_AUTH_SOCK="$(vault-conductor socket-path)"
+
+# Or print a POSIX export command directly
+eval "$(vault-conductor env)"
+
+# Check agent status (or add --json for scripting)
+vault-conductor status
+
 # Stop the background agent
 vault-conductor stop
 ```
 
+Global options `--runtime-dir <DIR>` and `--socket <PATH>` are available across `start`, `stop`, `status`, `socket-path`, and `env` to pin custom paths (for example in CI or systemd units). Custom runtime directories must be owner-only (`0700`), and custom socket parent directories must have no group/other permissions (`mode & 0o077 == 0`).
+
 The `start` command also supports `--config` option to provide a custom configuration path. **Environment variables always take precedence over config file.**
+
+### Upgrading from older versions
+
+Versions prior to this release placed runtime files at `/tmp/vc-$USER-ssh-agent.{pid,sock}`. Stop any running pre-upgrade agent before starting the new version. If a live legacy socket is detected, `start` will refuse to launch a duplicate agent until the old one is stopped.
 
 ## Debug
 
